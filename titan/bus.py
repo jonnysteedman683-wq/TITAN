@@ -17,9 +17,15 @@ class RedisStreamLedger:
         self._client: aioredis.Redis | None = None
 
     async def connect(self) -> None:
-        if self._client is None:
-            self._client = aioredis.from_url(self._url, decode_responses=True)
-        await self._client.ping()
+        if self._client is not None:
+            return
+        client = aioredis.from_url(self._url, decode_responses=True)
+        try:
+            await client.ping()
+        except Exception:
+            await client.aclose()
+            raise
+        self._client = client
 
     async def close(self) -> None:
         if self._client is not None:
