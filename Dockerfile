@@ -8,9 +8,12 @@ WORKDIR /app
 
 COPY pyproject.toml README.md SOUL.md ./
 COPY titan/ ./titan/
-COPY run_gateway.py run_supervisor.py run_worker.py ./
+COPY run_gateway.py run_supervisor.py run_worker.py run_sandbox.py ./
 
-RUN pip install --upgrade pip \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends docker-cli \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --upgrade pip \
     && pip install . \
     && useradd -m -u 10001 titan \
     && chown -R titan:titan /app

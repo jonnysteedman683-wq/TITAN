@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
+import httpx
+
 from .governance import validate_python_ast
 
 ToolFunc = Callable[..., Awaitable[Any]]
@@ -356,12 +358,45 @@ async def _run_python_docker(code: str) -> str:
     )
 
 
+async def _run_python_runner(
+    code: str, transport: httpx.BaseTransport | None = None
+) -> str:
+    base_url = os.environ.get("TITAN_SANDBOX_RUNNER_URL", "").rstrip("/")
+    token = os.environ.get("TITAN_SANDBOX_TOKEN", "")
+    if not base_url or len(token) < 16:
+        raise RuntimeError(
+            "TITAN_SANDBOX_RUNNER_URL and a strong TITAN_SANDBOX_TOKEN are required"
+        )
+    async with httpx.AsyncClient(
+        timeout=10.0, transport=transport
+    ) as client:
+        response = await client.post(
+            f"{base_url}/execute",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"code": code},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(
+        payload.get("exit_code"), int
+    ):
+        raise RuntimeError("Sandbox runner returned an invalid response")
+    return json.dumps(payload, separators=(",", ":"))
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     mode = os.environ.get("TITAN_PYTHON_SANDBOX", "docker").lower()
     if mode not in {"subprocess", "docker"}:
         raise ValueError("TITAN_PYTHON_SANDBOX must be subprocess or docker")
-    runner = _run_python_docker if mode == "docker" else _run_python_subprocess
+    if mode == "docker":
+        runner = (
+            _run_python_runner
+            if os.environ.get("TITAN_SANDBOX_RUNNER_URL")
+            else _run_python_docker
+        )
+    else:
+        runner = _run_python_subprocess
 
     @registry.register(
         name="run_safe_python",
