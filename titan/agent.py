@@ -26,7 +26,7 @@ class LLMProvider(Protocol):
         self,
         system_prompt: str,
         history: list[dict[str, Any]],
-        tools: list[dict[str, str]],
+        tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         ...
 
@@ -183,6 +183,30 @@ class TitanAgent:
                 "Failed to clear checkpoint for %s", envelope.correlation_id
             )
 
+    def _tool_permissions(
+        self, envelope: EventEnvelope
+    ) -> tuple[frozenset[str] | None, frozenset[str]]:
+        metadata = envelope.payload.get("metadata", {})
+        if not isinstance(metadata, dict):
+            return frozenset(), frozenset()
+        allowed = metadata.get("allowed_tools")
+        if allowed is None:
+            allowed_set = None
+        elif isinstance(allowed, list) and all(
+            isinstance(item, str) for item in allowed
+        ):
+            allowed_set = frozenset(allowed)
+        else:
+            allowed_set = frozenset()
+        approved = metadata.get("approved_tools", [])
+        if isinstance(approved, list):
+            approved_set = frozenset(
+                item for item in approved if isinstance(item, str)
+            )
+        else:
+            approved_set = frozenset()
+        return allowed_set, approved_set
+
     async def handle_task(self, envelope: EventEnvelope) -> EventEnvelope:
         checkpoint = await self._load_checkpoint(envelope)
         final_decision = checkpoint.get("final_decision")
@@ -254,7 +278,15 @@ class TitanAgent:
                 }
                 checkpoint["next_step"] = step
                 await self._save_checkpoint(envelope, checkpoint)
-                tool_output = await self.tools.execute(name, arguments)
+                allowed_tools, approved_tools = self._tool_permissions(
+                    envelope
+                )
+                tool_output = await self.tools.execute(
+                    name,
+                    arguments,
+                    allowed_tools=allowed_tools,
+                    approved_tools=approved_tools,
+                )
                 history.append(
                     {
                         "role": "assistant",
@@ -277,14 +309,14 @@ class TitanAgent:
                     {"tool": name, "ok": tool_output.get("ok", False)},
                     envelope.correlation_id,
                 )
-                if (
-                    not tool_output.get("ok", False)
-                    and tool_output.get("retryable", False)
+                if not tool_output.get("ok", False) and (
+                    tool_output.get("fatal", False)
+                    or tool_output.get("retryable", False)
                 ):
                     return self._failure(
                         envelope,
                         str(tool_output.get("error", "Tool failed")),
-                        retryable=True,
+                        retryable=bool(tool_output.get("retryable", False)),
                         error_type=str(
                             tool_output.get("error_type", "tool_error")
                         ),

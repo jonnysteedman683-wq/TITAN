@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
@@ -61,6 +63,22 @@ def test_rest_requires_bearer_token(monkeypatch) -> None:
     assert ledger.published[0][0] == "titan:tasks:incoming"
 
 
+def test_submit_accepts_task_tool_allowlist(monkeypatch) -> None:
+    client, ledger = make_client(monkeypatch)
+
+    with client:
+        response = client.post(
+            "/tasks",
+            json={"goal": "test", "allowed_tools": ["run_safe_python"]},
+            headers={"Authorization": "Bearer test-token"},
+        )
+
+    assert response.status_code == 200
+    assert ledger.published[0][1].payload["metadata"]["allowed_tools"] == [
+        "run_safe_python"
+    ]
+
+
 def test_websocket_requires_bearer_token(monkeypatch) -> None:
     client, _ledger = make_client(monkeypatch)
 
@@ -82,3 +100,46 @@ def test_websocket_accepts_bearer_token_and_answers_ping(monkeypatch) -> None:
         ) as websocket:
             websocket.send_text("ping")
             assert websocket.receive_text() == "pong"
+
+
+def test_scoped_token_enforces_route_permissions(monkeypatch) -> None:
+    client, _ledger = make_client(monkeypatch)
+    monkeypatch.setenv(
+        "TITAN_SCOPED_TOKENS",
+        json.dumps({"submit-token": ["tasks:submit"]}),
+    )
+    monkeypatch.delenv("TITAN_API_TOKEN")
+
+    with client:
+        submitted = client.post(
+            "/tasks",
+            json={"goal": "test"},
+            headers={"Authorization": "Bearer submit-token"},
+        )
+        forbidden = client.get(
+            "/tasks/missing",
+            headers={"Authorization": "Bearer submit-token"},
+        )
+        with pytest.raises(WebSocketDisconnect) as error:
+            with client.websocket_connect(
+                "/ws/telemetry",
+                headers={"Authorization": "Bearer submit-token"},
+            ):
+                pass
+
+    assert submitted.status_code == 200
+    assert forbidden.status_code == 403
+    assert error.value.code == 1008
+
+
+def test_websocket_rejects_query_token(monkeypatch) -> None:
+    client, _ledger = make_client(monkeypatch)
+
+    with client:
+        with pytest.raises(WebSocketDisconnect) as error:
+            with client.websocket_connect(
+                "/ws/telemetry?token=test-token"
+            ):
+                pass
+
+    assert error.value.code == 1008
