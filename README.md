@@ -16,7 +16,8 @@ TITAN is a decoupled, event-driven multi-agent framework built around persistent
 
 ```text
 SOUL.md                 Constitutional identity, boundaries, and policy
-pyproject.toml          Package metadata and dependencies
+pyproject.toml          Package metadata, dependencies, and console script
+.github/workflows/ci.yml GitHub Actions Redis 7.4 test workflow
 Dockerfile              Non-root container image
 docker-compose.yml      Hardened local Redis, gateway, supervisor, and workers
 .env.example            Secret and provider placeholders; copy to .env
@@ -29,6 +30,7 @@ titan/
   bus.py                Redis Streams ledger and Redis Pub/Sub telemetry
   governance.py         SOUL.md loader and AST safety validator
   llm.py                Gemini, OpenAI-compatible, and fallback providers
+  cli.py                Command-line task, telemetry, status, and DLQ client
   tools.py              Async ToolRegistry and sandboxed executor
   agent.py              Autonomous Plan -> Act -> Observe worker loop
   orchestrator.py       Capability router, task state, and result supervisor
@@ -59,6 +61,25 @@ TEST_REDIS_URL='redis://127.0.0.1:6379/15' pytest -v tests/test_titan_integratio
 ```
 
 The fixture refuses any URL that does not identify DB 15 and flushes only that database between tests. Use a disposable Redis instance when running the suite.
+
+## CLI client
+
+Install the package to expose the `titan` console script, then set the gateway token:
+
+```bash
+export TITAN_API_TOKEN='replace-with-a-local-token'
+titan submit "Write a Python script to validate webhook HMAC signatures"
+titan status <correlation_id>
+titan watch
+titan dlq --count 10
+titan replay <entry_id>
+```
+
+The CLI defaults to `http://127.0.0.1:8080`; override it with `--url` or `TITAN_GATEWAY_URL`. Telemetry watching uses the Bearer authorization header rather than placing the token in the WebSocket URL.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs the full pytest suite on pushes to `main` and pull requests against a Redis 7.4 service container. The integration fixture continues to require and flush only DB 15.
 
 ## Run a local cluster
 
