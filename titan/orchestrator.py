@@ -10,7 +10,15 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, EventType, TaskSpec, derive_event_id
+from .envelopes import (
+    EventEnvelope,
+    EventType,
+    TaskSpec,
+    derive_event_id,
+    event_attempt,
+    event_run_id,
+)
+from .retry import RetryPolicy, RetryScheduler
 
 logger = logging.getLogger("titan.orchestrator")
 
@@ -76,6 +84,8 @@ class TitanOrchestrator:
         worker_group: str = "titan-workers",
         result_group: str = "titan-orchestrator",
         consumer_name: str = "orchestrator",
+        retry_policy: RetryPolicy | None = None,
+        retry_scheduler: RetryScheduler | None = None,
     ) -> None:
         if isinstance(telemetry, str):
             dispatch_stream = telemetry
@@ -96,6 +106,10 @@ class TitanOrchestrator:
         self.worker_group = worker_group
         self.result_group = result_group
         self.consumer_name = consumer_name
+        self.retry_policy = retry_policy or RetryPolicy()
+        self.retry_scheduler = retry_scheduler or RetryScheduler(
+            ledger, self.retry_policy
+        )
 
     async def _emit_telemetry(
         self, topic: str, envelope: EventEnvelope
@@ -181,6 +195,106 @@ class TitanOrchestrator:
             reason,
         )
 
+    async def _dead_letter_failure(
+        self,
+        result: EventEnvelope,
+        original: EventEnvelope,
+        target_stream: str,
+        reason: str,
+    ) -> None:
+        attempt = event_attempt(original)
+        dead_letter = EventEnvelope(
+            event_type=EventType.TASK_DEAD_LETTERED,
+            sender=self.orchestrator_id,
+            correlation_id=original.correlation_id,
+            event_id=derive_event_id(result.event_id, "dead_letter"),
+            payload={
+                "source_stream": target_stream,
+                "attempts": attempt,
+                "original_event": original.to_redis_fields(),
+            },
+        )
+        await self.ledger.publish_once("titan:dlq", dead_letter)
+        await self.escalate_failure(
+            correlation_id=original.correlation_id,
+            reason=reason,
+            source_stream=target_stream,
+            attempts=attempt,
+            original_payload=original.payload,
+            event_id=derive_event_id(dead_letter.event_id, "escalation"),
+        )
+
+    async def _handle_retryable_failure(
+        self, result: EventEnvelope
+    ) -> None:
+        raw_original = result.payload.get("original_event")
+        if not isinstance(raw_original, dict):
+            await self.escalate_failure(
+                correlation_id=result.correlation_id,
+                reason="Retryable failure is missing its original event",
+                source_stream=self.results_stream,
+                attempts=int(result.payload.get("attempts", 0)),
+                original_payload=result.payload,
+                event_id=derive_event_id(result.event_id, "escalation"),
+            )
+            return
+        original = EventEnvelope.from_redis_fields(raw_original)
+        current_attempt = event_attempt(original)
+        next_attempt = current_attempt + 1
+        target_stream = original.payload.get(
+            "target_stream"
+        ) or result.payload.get("source_stream")
+        if not isinstance(target_stream, str) or not target_stream:
+            await self.escalate_failure(
+                correlation_id=result.correlation_id,
+                reason="Retryable failure is missing its target stream",
+                source_stream=self.results_stream,
+                attempts=current_attempt,
+                original_payload=original.payload,
+                event_id=derive_event_id(result.event_id, "escalation"),
+            )
+            return
+        if next_attempt > self.retry_policy.max_retries:
+            await self._dead_letter_failure(
+                result,
+                original,
+                target_stream,
+                f"Exceeded max_retries ({self.retry_policy.max_retries}) "
+                "via worker failure",
+            )
+            return
+        delay_s = self.retry_policy.compute_backoff_s(next_attempt)
+        execute_at = await self.retry_scheduler.schedule(
+            original, target_stream, next_attempt, delay_s
+        )
+        await self.set_task_state(
+            original.correlation_id,
+            status="retry_scheduled",
+            attempt=str(next_attempt),
+            next_retry_at=str(execute_at),
+        )
+        retry_event = EventEnvelope(
+            event_type=EventType.TASK_RETRY_SCHEDULED,
+            sender=self.orchestrator_id,
+            correlation_id=original.correlation_id,
+            event_id=derive_event_id(result.event_id, "retry_scheduled"),
+            payload={
+                "source_stream": target_stream,
+                "attempt": next_attempt,
+                "max_retries": self.retry_policy.max_retries,
+                "delay_s": round(delay_s, 2),
+            },
+        )
+        try:
+            await self._emit_telemetry(
+                f"agent.telemetry.{self.orchestrator_id}", retry_event
+            )
+        except Exception:
+            logger.exception(
+                "Failed to emit retry telemetry for %s",
+                original.correlation_id,
+            )
+
     async def _route_loop(self) -> None:
         group = "titan-orchestrators"
         async for entry_id, envelope in self.ledger.consume(
@@ -191,15 +305,15 @@ class TitanOrchestrator:
                     envelope
                 )
                 await self.ledger.ensure_group(target_stream, target_group)
+                run_id = event_run_id(envelope)
                 assigned = EventEnvelope(
                     event_type=EventType.TASK_ASSIGNED,
                     sender=self.orchestrator_id,
                     correlation_id=envelope.correlation_id,
-                    event_id=derive_event_id(
-                        envelope.event_id, f"assigned:{route_name}"
-                    ),
+                    event_id=derive_event_id(run_id, "delivery:0"),
                     payload={
                         **envelope.payload,
+                        "run_id": run_id,
                         "route": route_name,
                         "target_stream": target_stream,
                     },
@@ -262,7 +376,9 @@ class TitanOrchestrator:
                         worker=envelope.sender,
                         error=error,
                     )
-                    if not retryable:
+                    if retryable:
+                        await self._handle_retryable_failure(envelope)
+                    else:
                         await self.escalate_failure(
                             correlation_id=envelope.correlation_id,
                             reason=error,

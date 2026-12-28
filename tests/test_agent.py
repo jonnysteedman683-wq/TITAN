@@ -5,9 +5,29 @@ from typing import Any
 import pytest
 
 from titan.agent import TitanAgent
-from titan.envelopes import EventEnvelope, EventType, derive_event_id
+from titan.envelopes import (
+    EventEnvelope,
+    EventType,
+    derive_result_event_id,
+)
 from titan.governance import Constitution
 from titan.tools import ToolRegistry
+
+
+class FakeCheckpointClient:
+    def __init__(self) -> None:
+        self.values = {}
+        self.expirations = {}
+
+    async def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    async def set(self, key: str, value: str, ex: int) -> None:
+        self.values[key] = value
+        self.expirations[key] = ex
+
+    async def delete(self, key: str) -> None:
+        self.values.pop(key, None)
 
 
 class FakeLedger:
@@ -16,6 +36,7 @@ class FakeLedger:
         self.published = []
         self.acknowledged = []
         self.dedup = {}
+        self.client = FakeCheckpointClient()
 
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         self.published.append((stream, envelope))
@@ -64,7 +85,10 @@ class FakeLLM:
         tools: list[dict[str, str]],
     ) -> dict[str, Any]:
         self.histories.append(deepcopy(history))
-        return next(self.decisions)
+        decision = next(self.decisions)
+        if isinstance(decision, Exception):
+            raise decision
+        return decision
 
 
 def make_constitution() -> Constitution:
@@ -191,7 +215,7 @@ async def test_run_skips_execution_when_result_was_already_published() -> None:
         event_id="assigned-event",
     )
     ledger = FakeLedger([("1-0", envelope)])
-    result_event_id = derive_event_id(envelope.event_id, "result")
+    result_event_id = derive_result_event_id(envelope)
     ledger.dedup[("titan:results", result_event_id)] = "7-0"
     llm = FakeLLM([])
     agent = make_agent(ledger, llm, ToolRegistry())
@@ -203,3 +227,83 @@ async def test_run_skips_execution_when_result_was_already_published() -> None:
     assert ledger.acknowledged == [
         ("titan:tasks:worker", "titan-workers", "1-0")
     ]
+
+
+@pytest.mark.asyncio
+async def test_restart_resumes_without_repeating_completed_tool() -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        payload={"goal": "double four"},
+        correlation_id="correlation-resume",
+        event_id="assigned-resume",
+    )
+    ledger = FakeLedger()
+    calls = []
+    tools = ToolRegistry()
+
+    @tools.register("double", "Double an integer")
+    async def double(value: int) -> int:
+        calls.append(value)
+        return value * 2
+
+    first_llm = FakeLLM(
+        [
+            {"action": "tool", "name": "double", "args": {"value": 4}},
+            RuntimeError("LLM unavailable"),
+        ]
+    )
+    first_agent = make_agent(ledger, first_llm, tools)
+
+    failed = await first_agent.handle_task(envelope)
+
+    assert failed.event_type == EventType.TASK_FAILED
+    assert failed.payload["retryable"] is True
+    assert failed.payload["error_type"] == "llm_provider"
+    assert calls == [4]
+
+    second_llm = FakeLLM([{"action": "final", "content": "8"}])
+    second_agent = make_agent(ledger, second_llm, tools)
+
+    completed = await second_agent.handle_task(envelope)
+
+    assert completed.event_type == EventType.TASK_COMPLETED
+    assert completed.payload["result"] == "8"
+    assert calls == [4]
+    assert len(second_llm.histories) == 1
+    assert second_llm.histories[0][-1]["role"] == "tool"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_tool_is_not_reexecuted() -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        payload={"goal": "double four"},
+        correlation_id="correlation-interrupted",
+        event_id="assigned-interrupted",
+    )
+    ledger = FakeLedger()
+    calls = []
+    tools = ToolRegistry()
+
+    @tools.register("double", "Double an integer")
+    async def double(value: int) -> int:
+        calls.append(value)
+        return value * 2
+
+    agent = make_agent(ledger, FakeLLM([]), tools)
+    checkpoint = agent._initial_checkpoint(envelope)
+    checkpoint["pending_tool"] = {
+        "name": "double",
+        "args": {"value": 4},
+        "step": 1,
+    }
+    await agent._save_checkpoint(envelope, checkpoint)
+
+    outcome = await agent.handle_task(envelope)
+
+    assert outcome.event_type == EventType.TASK_FAILED
+    assert outcome.payload["error_type"] == "interrupted_tool"
+    assert outcome.payload["retryable"] is False
+    assert calls == []

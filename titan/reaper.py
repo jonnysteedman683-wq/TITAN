@@ -8,31 +8,19 @@ import time
 from dataclasses import dataclass
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, EventType
+from .envelopes import (
+    EventEnvelope,
+    EventType,
+    derive_event_id,
+    event_attempt,
+    event_run_id,
+)
 from .orchestrator import TitanOrchestrator
+from .retry import RetryPolicy, RetryScheduler
 
 logger = logging.getLogger("titan.reaper")
 
-POP_DUE_RETRIES_LUA = """
-local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
-if #items > 0 then
-    redis.call('ZREM', KEYS[1], unpack(items))
-end
-return items
-"""
-
-
-@dataclass(frozen=True, slots=True)
-class ReaperPolicy:
-    min_idle_ms: int = 30_000
-    poll_interval_s: float = 2.0
-    retry_poll_interval_s: float = 0.5
-    max_retries: int = 3
-    base_backoff_s: float = 2.0
-    max_backoff_s: float = 60.0
-    jitter_ratio: float = 0.2
-    claim_batch_size: int = 50
-    retry_meta_ttl_s: int = 86_400 * 7
+ReaperPolicy = RetryPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +39,8 @@ class DeadLetterReaper:
         reaper_id: str = "reaper-1",
         retry_zset_key: str = "titan:retry_schedule",
         dlq_stream: str = "titan:dlq",
-        policy: ReaperPolicy | None = None,
+        policy: RetryPolicy | None = None,
+        retry_scheduler: RetryScheduler | None = None,
     ) -> None:
         self.ledger = ledger
         self.telemetry = telemetry
@@ -60,11 +49,10 @@ class DeadLetterReaper:
         self.reaper_id = reaper_id
         self.retry_zset_key = retry_zset_key
         self.dlq_stream = dlq_stream
-        self.policy = policy or ReaperPolicy()
-        self._pop_due_sha: str | None = None
-
-    def _retry_meta_key(self, correlation_id: str) -> str:
-        return f"titan:retries:{correlation_id}"
+        self.policy = policy or RetryPolicy()
+        self.retry_scheduler = retry_scheduler or RetryScheduler(
+            ledger, self.policy, retry_zset_key
+        )
 
     def compute_backoff_s(self, attempt: int) -> float:
         raw = min(
@@ -77,12 +65,6 @@ class DeadLetterReaper:
             * random.uniform(-1.0, 1.0)
         )
         return max(0.25, raw + jitter)
-
-    async def _next_attempt(self, correlation_id: str) -> int:
-        key = self._retry_meta_key(correlation_id)
-        attempt = await self.ledger.client.hincrby(key, "attempts", 1)
-        await self.ledger.client.expire(key, self.policy.retry_meta_ttl_s)
-        return int(attempt)
 
     async def _handle_reclaimed_entry(
         self,
@@ -101,6 +83,10 @@ class DeadLetterReaper:
             corrupt_envelope = EventEnvelope(
                 event_type=EventType.TASK_DEAD_LETTERED,
                 sender=self.reaper_id,
+                correlation_id=str(fields.get("correlation_id", "")),
+                event_id=derive_event_id(
+                    f"{target.stream}:{entry_id}", "corrupt"
+                ),
                 payload={
                     "source_stream": target.stream,
                     "entry_id": entry_id,
@@ -108,26 +94,24 @@ class DeadLetterReaper:
                     "raw": fields,
                 },
             )
-            await self.ledger.publish(self.dlq_stream, corrupt_envelope)
+            await self.ledger.publish_once(self.dlq_stream, corrupt_envelope)
             await self.ledger.ack(
                 target.stream, target.consumer_group, entry_id
             )
             return
 
-        attempt = await self._next_attempt(envelope.correlation_id)
-        if attempt <= self.policy.max_retries:
-            delay_s = self.compute_backoff_s(attempt)
-            execute_at = time.time() + delay_s
-            scheduled_payload = json.dumps(
-                {
-                    "target_stream": target.stream,
-                    "attempt": attempt,
-                    "envelope": envelope.to_redis_fields(),
-                },
-                separators=(",", ":"),
+        current_attempt = event_attempt(envelope)
+        next_attempt = current_attempt + 1
+        if next_attempt <= self.policy.max_retries:
+            delay_s = self.compute_backoff_s(next_attempt)
+            execute_at = await self.retry_scheduler.schedule(
+                envelope, target.stream, next_attempt, delay_s
             )
-            await self.ledger.client.zadd(
-                self.retry_zset_key, {scheduled_payload: execute_at}
+            await self.orchestrator.set_task_state(
+                envelope.correlation_id,
+                status="retry_scheduled",
+                attempt=str(next_attempt),
+                next_retry_at=str(execute_at),
             )
             await self.ledger.ack(
                 target.stream, target.consumer_group, entry_id
@@ -136,25 +120,29 @@ class DeadLetterReaper:
                 event_type=EventType.TASK_RETRY_SCHEDULED,
                 sender=self.reaper_id,
                 correlation_id=envelope.correlation_id,
+                event_id=derive_event_id(
+                    event_run_id(envelope),
+                    f"retry_scheduled:{next_attempt}",
+                ),
                 payload={
                     "source_stream": target.stream,
-                    "attempt": attempt,
+                    "attempt": next_attempt,
                     "max_retries": self.policy.max_retries,
                     "delay_s": round(delay_s, 2),
                 },
             )
-            await self.telemetry.emit(
-                f"agent.telemetry.{self.reaper_id}", retry_event
-            )
-            await self.orchestrator.set_task_state(
-                envelope.correlation_id,
-                status="retry_scheduled",
-                attempt=str(attempt),
-                next_retry_at=str(execute_at),
-            )
+            try:
+                await self.telemetry.emit(
+                    f"agent.telemetry.{self.reaper_id}", retry_event
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to emit retry telemetry for %s",
+                    envelope.correlation_id,
+                )
             logger.info(
                 "Scheduled retry %d/%d for task %s on %s in %.2fs",
-                attempt,
+                next_attempt,
                 self.policy.max_retries,
                 envelope.correlation_id,
                 target.stream,
@@ -166,17 +154,17 @@ class DeadLetterReaper:
             event_type=EventType.TASK_DEAD_LETTERED,
             sender=self.reaper_id,
             correlation_id=envelope.correlation_id,
+            event_id=derive_event_id(
+                f"{target.stream}:{entry_id}", "dead-letter"
+            ),
             payload={
                 "source_stream": target.stream,
                 "original_entry_id": entry_id,
-                "attempts": attempt - 1,
+                "attempts": current_attempt,
                 "original_event": envelope.to_redis_fields(),
             },
         )
-        await self.ledger.publish(self.dlq_stream, dead_letter)
-        await self.ledger.ack(
-            target.stream, target.consumer_group, entry_id
-        )
+        await self.ledger.publish_once(self.dlq_stream, dead_letter)
         await self.orchestrator.escalate_failure(
             correlation_id=envelope.correlation_id,
             reason=(
@@ -184,8 +172,12 @@ class DeadLetterReaper:
                 "via XAUTOCLAIM idle timeout"
             ),
             source_stream=target.stream,
-            attempts=attempt - 1,
+            attempts=current_attempt,
             original_payload=envelope.payload,
+            event_id=derive_event_id(dead_letter.event_id, "escalation"),
+        )
+        await self.ledger.ack(
+            target.stream, target.consumer_group, entry_id
         )
 
     async def reap_stream_once(self, target: WatchedStream) -> int:
@@ -236,31 +228,32 @@ class DeadLetterReaper:
             await asyncio.sleep(self.policy.poll_interval_s)
 
     async def dispatch_due_retries_once(self) -> int:
-        if self._pop_due_sha is None:
-            self._pop_due_sha = await self.ledger.client.script_load(
-                POP_DUE_RETRIES_LUA
-            )
-        due_items: list[str] = await self.ledger.client.evalsha(
-            self._pop_due_sha,
-            1,
-            self.retry_zset_key,
-            str(time.time()),
-            str(self.policy.claim_batch_size),
-        )
+        due_items = await self.retry_scheduler.peek_due()
+        dispatched = 0
         for raw in due_items:
             try:
                 item = json.loads(raw)
                 envelope = EventEnvelope.from_redis_fields(item["envelope"])
-                envelope.payload["attempt"] = item["attempt"]
-                await self.ledger.publish(item["target_stream"], envelope)
+                attempt = int(item["attempt"])
+                run_id = event_run_id(envelope)
+                envelope.payload["run_id"] = run_id
+                envelope.payload["attempt"] = attempt
+                envelope.event_id = derive_event_id(
+                    run_id, f"delivery:{attempt}"
+                )
+                await self.ledger.publish_once(
+                    item["target_stream"], envelope
+                )
                 await self.orchestrator.set_task_state(
                     envelope.correlation_id,
                     status="requeued",
-                    attempt=str(item["attempt"]),
+                    attempt=str(attempt),
                 )
+                await self.retry_scheduler.remove(raw)
+                dispatched += 1
             except Exception:
                 logger.exception("Failed dispatching due retry item")
-        return len(due_items)
+        return dispatched
 
     async def _retry_dispatch_loop(self) -> None:
         while True:

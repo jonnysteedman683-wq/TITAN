@@ -58,6 +58,8 @@ class ToolRegistry:
             return {
                 "ok": False,
                 "error": f"Tool '{name}' timed out after {spec.timeout_s}s",
+                "error_type": "timeout",
+                "retryable": True,
             }
         except Exception as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

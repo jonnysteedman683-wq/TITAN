@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -11,11 +12,19 @@ import pytest_asyncio
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
+from titan.agent import TitanAgent
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
-from titan.envelopes import EventEnvelope, EventType
+from titan.envelopes import (
+    EventEnvelope,
+    EventType,
+    derive_result_event_id,
+)
 from titan.gateway import create_gateway_app
+from titan.governance import Constitution
 from titan.orchestrator import DEFAULT_ROUTES, TitanOrchestrator
 from titan.reaper import DeadLetterReaper, ReaperPolicy, WatchedStream
+from titan.retry import RetryScheduler
+from titan.tools import ToolRegistry
 
 TEST_REDIS_URL = os.environ.get(
     "TEST_REDIS_URL", "redis://127.0.0.1:6379/15"
@@ -46,6 +55,21 @@ class RecordingTelemetry:
         return None
 
 
+class SequenceLLM:
+    def __init__(self, decisions: list) -> None:
+        self.decisions = iter(decisions)
+        self.histories = []
+
+    async def decide(
+        self, system_prompt: str, history: list, tools: list
+    ) -> dict:
+        self.histories.append(history)
+        decision = next(self.decisions)
+        if isinstance(decision, Exception):
+            raise decision
+        return decision
+
+
 @pytest_asyncio.fixture
 async def ledger():
     _assert_isolated_database()
@@ -65,8 +89,31 @@ def telemetry() -> RecordingTelemetry:
 
 
 @pytest.fixture
+def retry_policy() -> ReaperPolicy:
+    return ReaperPolicy(
+        min_idle_ms=10,
+        poll_interval_s=0.05,
+        retry_poll_interval_s=0.05,
+        max_retries=2,
+        base_backoff_s=0.25,
+        max_backoff_s=1.0,
+        jitter_ratio=0.0,
+    )
+
+
+@pytest.fixture
+def retry_scheduler(
+    ledger: RedisStreamLedger, retry_policy: ReaperPolicy
+) -> RetryScheduler:
+    return RetryScheduler(ledger, retry_policy)
+
+
+@pytest.fixture
 def orchestrator(
-    ledger: RedisStreamLedger, telemetry: RecordingTelemetry
+    ledger: RedisStreamLedger,
+    telemetry: RecordingTelemetry,
+    retry_policy: ReaperPolicy,
+    retry_scheduler: RetryScheduler,
 ) -> TitanOrchestrator:
     return TitanOrchestrator(
         ledger=ledger,
@@ -74,6 +121,8 @@ def orchestrator(
         incoming_stream="titan:tasks:incoming",
         results_stream="titan:results",
         escalations_stream="titan:escalations",
+        retry_policy=retry_policy,
+        retry_scheduler=retry_scheduler,
     )
 
 
@@ -82,6 +131,8 @@ def reaper(
     ledger: RedisStreamLedger,
     telemetry: RecordingTelemetry,
     orchestrator: TitanOrchestrator,
+    retry_policy: ReaperPolicy,
+    retry_scheduler: RetryScheduler,
 ) -> DeadLetterReaper:
     watched = [
         WatchedStream(stream=route.stream, consumer_group=route.consumer_group)
@@ -97,15 +148,8 @@ def reaper(
         telemetry=telemetry,
         orchestrator=orchestrator,
         watched_streams=watched,
-        policy=ReaperPolicy(
-            min_idle_ms=10,
-            poll_interval_s=0.05,
-            retry_poll_interval_s=0.05,
-            max_retries=2,
-            base_backoff_s=0.25,
-            max_backoff_s=1.0,
-            jitter_ratio=0.0,
-        ),
+        policy=retry_policy,
+        retry_scheduler=retry_scheduler,
     )
 
 
@@ -281,6 +325,106 @@ async def test_orchestrator_routes_and_persists_state(
         route_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await route_task
+
+
+@pytest.mark.asyncio
+async def test_retryable_failure_requeues_and_resumes_checkpoint(
+    ledger: RedisStreamLedger,
+    orchestrator: TitanOrchestrator,
+    reaper: DeadLetterReaper,
+    telemetry: RecordingTelemetry,
+) -> None:
+    calls = []
+    tools = ToolRegistry()
+
+    @tools.register("double", "Double an integer")
+    async def double(value: int) -> int:
+        calls.append(value)
+        return value * 2
+
+    constitution = Constitution(
+        content="Operate safely.",
+        sha256="a" * 64,
+        source_path=Path("SOUL.md"),
+    )
+
+    def make_agent(llm: SequenceLLM) -> TitanAgent:
+        return TitanAgent(
+            agent_id="worker-test",
+            ledger=ledger,
+            telemetry=telemetry,
+            tools=tools,
+            llm=llm,
+            constitution=constitution,
+            inbox_stream="titan:tasks:code",
+            consumer_group="titan-workers-code",
+        )
+
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        correlation_id="correlation-resume-integration",
+        event_id="delivery-0",
+        payload={
+            "goal": "double four",
+            "run_id": "run-resume",
+            "target_stream": "titan:tasks:code",
+            "attempt": 0,
+        },
+    )
+    first_agent = make_agent(
+        SequenceLLM(
+            [
+                {
+                    "action": "tool",
+                    "name": "double",
+                    "args": {"value": 4},
+                },
+                RuntimeError("LLM unavailable"),
+            ]
+        )
+    )
+
+    failure = await first_agent.handle_task(envelope)
+    assert failure.event_type == EventType.TASK_FAILED
+    assert failure.payload["retryable"] is True
+    failure.event_id = derive_result_event_id(envelope)
+    await ledger.publish_once("titan:results", failure)
+
+    results_task = asyncio.create_task(orchestrator._results_loop())
+    try:
+        for _ in range(40):
+            state = await orchestrator.get_task_state(
+                envelope.correlation_id
+            )
+            if state.get("status") == "retry_scheduled":
+                break
+            await asyncio.sleep(0.05)
+        state = await orchestrator.get_task_state(envelope.correlation_id)
+        assert state["status"] == "retry_scheduled"
+        assert state["attempt"] == "1"
+    finally:
+        results_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await results_task
+
+    await asyncio.sleep(0.35)
+    assert await reaper.dispatch_due_retries_once() == 1
+    entries = await ledger.client.xrange("titan:tasks:code", count=5)
+    assert len(entries) == 1
+    _entry_id, fields = entries[0]
+    requeued = EventEnvelope.from_redis_fields(fields)
+    assert requeued.payload["attempt"] == 1
+    assert requeued.payload["run_id"] == "run-resume"
+    assert requeued.event_id != envelope.event_id
+
+    second_llm = SequenceLLM([{"action": "final", "content": "8"}])
+    completed = await make_agent(second_llm).handle_task(requeued)
+
+    assert completed.event_type == EventType.TASK_COMPLETED
+    assert completed.payload["result"] == "8"
+    assert calls == [4]
+    assert len(second_llm.histories) == 1
 
 
 @pytest.mark.asyncio
