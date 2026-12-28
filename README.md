@@ -25,6 +25,9 @@ run_cluster.py          Local multi-worker entrypoint
 run_gateway.py          Container gateway entrypoint
 run_supervisor.py       Capability router and dead-letter reaper entrypoint
 run_worker.py           Container worker entrypoint
+deploy/                 Production deployment overrides and guidance
+docs/                   Schema, security, and recovery runbooks
+scripts/                Backup and restore staging tools
 titan/
   envelopes.py          Canonical EventEnvelope, TaskSpec, and EventType schemas
   bus.py                Redis Streams ledger and Redis Pub/Sub telemetry
@@ -133,6 +136,10 @@ Routes support explicit `routing_key` values, capability lists, custom classifie
 `TitanOrchestrator.delegate_task` emits a `task.delegated` event to another capability stream. Delegation creates a child `run_id` and records `parent_run_id`, preventing parent and child result IDs from colliding. Consumer names include a hostname and unique suffix so scaled processes do not share a consumer identity.
 
 `ScalingController` reads Redis consumer-group lag and computes bounded worker counts through a resize callback. Use it with your deployment’s worker resize mechanism; it does not require a separate metrics database.
+
+## Production deployment and recovery
+
+Production deployment overrides, schema compatibility rules, security checks, backup tooling, and staged rollout instructions are documented in [deploy/README.md](deploy/README.md), [docs/event-schema.md](docs/event-schema.md), [docs/production-readiness.md](docs/production-readiness.md), and [docs/disaster-recovery.md](docs/disaster-recovery.md).
 
 ## Hardened Docker Compose
 

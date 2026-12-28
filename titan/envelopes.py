@@ -9,6 +9,14 @@ from enum import Enum
 from typing import Any
 
 
+SUPPORTED_SCHEMA_VERSION = "1.0"
+LEGACY_SCHEMA_VERSIONS = frozenset({"0.9"})
+
+
+class SchemaVersionError(ValueError):
+    pass
+
+
 class EventType(str, Enum):
     TASK_SUBMITTED = "task.submitted"
     TASK_ASSIGNED = "task.assigned"
@@ -30,6 +38,19 @@ def derive_event_id(source_event_id: str, purpose: str) -> str:
     ).hexdigest()
 
 
+def migrate_redis_fields(fields: dict[str, str]) -> dict[str, str]:
+    migrated = dict(fields)
+    version = migrated.get("schema_version", "0.9")
+    if version not in LEGACY_SCHEMA_VERSIONS | {SUPPORTED_SCHEMA_VERSION}:
+        raise SchemaVersionError(f"Unsupported schema version: {version}")
+    migrated["schema_version"] = SUPPORTED_SCHEMA_VERSION
+    payload = json.loads(migrated["payload"])
+    if not isinstance(payload, dict):
+        raise ValueError("Event payload must be a JSON object")
+    migrated["payload"] = json.dumps(payload, separators=(",", ":"))
+    return migrated
+
+
 @dataclass(slots=True)
 class EventEnvelope:
     event_type: EventType
@@ -38,7 +59,7 @@ class EventEnvelope:
     correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     timestamp: float = field(default_factory=time.time)
-    schema_version: str = "1.0"
+    schema_version: str = SUPPORTED_SCHEMA_VERSION
 
     def to_redis_fields(self) -> dict[str, str]:
         return {
@@ -53,14 +74,15 @@ class EventEnvelope:
 
     @classmethod
     def from_redis_fields(cls, fields: dict[str, str]) -> EventEnvelope:
+        migrated = migrate_redis_fields(fields)
         return cls(
-            event_id=fields["event_id"],
-            correlation_id=fields["correlation_id"],
-            event_type=EventType(fields["event_type"]),
-            sender=fields["sender"],
-            timestamp=float(fields["timestamp"]),
-            schema_version=fields.get("schema_version", "1.0"),
-            payload=json.loads(fields["payload"]),
+            event_id=migrated["event_id"],
+            correlation_id=migrated["correlation_id"],
+            event_type=EventType(migrated["event_type"]),
+            sender=migrated["sender"],
+            timestamp=float(migrated["timestamp"]),
+            schema_version=migrated["schema_version"],
+            payload=json.loads(migrated["payload"]),
         )
 
     def to_json(self) -> str:
