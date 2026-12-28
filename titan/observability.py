@@ -64,6 +64,7 @@ def log_event(
     logger: logging.Logger,
     message: str,
     correlation_id: str | None = None,
+    level: int = logging.INFO,
     **fields: Any,
 ) -> None:
     extra: dict[str, Any] = {}
@@ -71,7 +72,7 @@ def log_event(
         extra["correlation_id"] = correlation_id
     if fields:
         extra["titan_fields"] = fields
-    logger.info(message, extra=extra)
+    logger.log(level, message, extra=extra)
 
 
 @contextmanager
