@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class EventType(str, Enum):
+    TASK_SUBMITTED = "task.submitted"
+    TASK_ASSIGNED = "task.assigned"
+    TASK_COMPLETED = "task.completed"
+    TASK_FAILED = "task.failed"
+    TOOL_CALLED = "tool.called"
+    TELEMETRY = "agent.telemetry"
+    HEARTBEAT = "agent.heartbeat"
+
+
+@dataclass(slots=True)
+class EventEnvelope:
+    event_type: EventType
+    sender: str
+    payload: dict[str, Any]
+    correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    timestamp: float = field(default_factory=time.time)
+    schema_version: str = "1.0"
+
+    def to_redis_fields(self) -> dict[str, str]:
+        return {
+            "event_id": self.event_id,
+            "correlation_id": self.correlation_id,
+            "event_type": self.event_type.value,
+            "sender": self.sender,
+            "timestamp": str(self.timestamp),
+            "schema_version": self.schema_version,
+            "payload": json.dumps(self.payload, separators=(",", ":")),
+        }
+
+    @classmethod
+    def from_redis_fields(cls, fields: dict[str, str]) -> EventEnvelope:
+        return cls(
+            event_id=fields["event_id"],
+            correlation_id=fields["correlation_id"],
+            event_type=EventType(fields["event_type"]),
+            sender=fields["sender"],
+            timestamp=float(fields["timestamp"]),
+            schema_version=fields.get("schema_version", "1.0"),
+            payload=json.loads(fields["payload"]),
+        )
+
+    def to_json(self) -> str:
+        data = asdict(self)
+        data["event_type"] = self.event_type.value
+        return json.dumps(data, separators=(",", ":"))
+
+
+@dataclass(slots=True)
+class TaskSpec:
+    goal: str
+    sender: str = "api-client"
+    metadata: dict[str, Any] = field(default_factory=dict)
+    correlation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def to_envelope(self) -> EventEnvelope:
+        payload: dict[str, Any] = {"goal": self.goal}
+        if self.metadata:
+            payload["metadata"] = self.metadata
+        return EventEnvelope(
+            event_type=EventType.TASK_SUBMITTED,
+            sender=self.sender,
+            payload=payload,
+            correlation_id=self.correlation_id,
+        )
