@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import time
 from dataclasses import replace
@@ -20,11 +21,12 @@ from fastapi import (
     status,
     Request,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
 from .envelopes import EventEnvelope, EventType, TaskSpec, derive_event_id
-from .observability import increment, metrics_snapshot, set_gauge
+from .observability import increment, log_event, metrics_snapshot, set_gauge
 
 
 ALL_SCOPES = frozenset(
@@ -37,6 +39,12 @@ ALL_SCOPES = frozenset(
         "dlq:replay",
     }
 )
+
+logger = logging.getLogger("titan.gateway")
+
+
+def _client_host(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
 MAX_TASK_GOAL_LENGTH = 100_000  # 100KB
@@ -216,6 +224,13 @@ class RateLimiter:
                     "titan.rate_limit.exceeded",
                     attributes={"reason": "too_many_requests"},
                 )
+                log_event(
+                    logger,
+                    "Gateway rate limit exceeded",
+                    level=logging.WARNING,
+                    client=_client_host(request),
+                    path=request.url.path,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="Rate limit exceeded. Try again later.",
@@ -225,9 +240,17 @@ class RateLimiter:
 
 
 def verify_http_token(
+    request: Request,
     authorization: str | None = Header(default=None),
 ) -> None:
     if _scopes_for_authorization(authorization) is None:
+        log_event(
+            logger,
+            "Gateway authentication failed",
+            level=logging.WARNING,
+            client=_client_host(request),
+            path=request.url.path,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing bearer token",
@@ -236,15 +259,31 @@ def verify_http_token(
 
 def require_scope(scope: str):
     def dependency(
+        request: Request,
         authorization: str | None = Header(default=None),
     ) -> None:
         scopes = _scopes_for_authorization(authorization)
         if scopes is None:
+            log_event(
+                logger,
+                "Gateway authentication failed",
+                level=logging.WARNING,
+                client=_client_host(request),
+                path=request.url.path,
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing bearer token",
             )
         if scope not in scopes:
+            log_event(
+                logger,
+                "Gateway permission denied",
+                level=logging.WARNING,
+                client=_client_host(request),
+                path=request.url.path,
+                required_scope=scope,
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Missing required scope: {scope}",
@@ -268,11 +307,35 @@ def create_gateway_app(
     )
 
     async def rate_limit_middleware(request: Request, call_next):
-        await rate_limiter.check(request)
-        response = await call_next(request)
-        return response
+        try:
+            await rate_limiter.check(request)
+        except HTTPException as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
+        return await call_next(request)
 
     app.middleware("http")(rate_limit_middleware)
+
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )
+        if request.url.scheme == "https":
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
+        return response
+
+    app.middleware("http")(security_headers_middleware)
 
     async def broadcast_telemetry() -> None:
         async for topic, body in telemetry.listen():
@@ -400,7 +463,9 @@ def create_gateway_app(
         "/dlq/replay/{entry_id}",
         dependencies=[Depends(require_scope("dlq:replay"))],
     )
-    async def replay_dlq_entry(entry_id: str) -> dict[str, str]:
+    async def replay_dlq_entry(
+        entry_id: str, request: Request
+    ) -> dict[str, str]:
         matches = await ledger.client.xrange(
             "titan:dlq", min=entry_id, max=entry_id, count=1
         )
@@ -457,6 +522,14 @@ def create_gateway_app(
         await ledger.publish_once("titan:audit", audit)
         await ledger.client.xdel("titan:dlq", entry_id)
         increment("titan.dlq.replayed")
+        log_event(
+            logger,
+            "DLQ entry replayed",
+            correlation_id=original.correlation_id,
+            client=_client_host(request),
+            entry_id=entry_id,
+            new_stream_entry_id=new_id,
+        )
         return {
             "replayed_correlation_id": original.correlation_id,
             "new_stream_entry_id": new_id,
@@ -472,12 +545,26 @@ def create_gateway_app(
         ).split(",")
         allowed_origins = [o.strip() for o in allowed_origins if o.strip()]
         if origin and allowed_origins and origin not in allowed_origins:
+            log_event(
+                logger,
+                "WebSocket origin rejected",
+                level=logging.WARNING,
+                client=websocket.client.host if websocket.client else "unknown",
+                origin=origin,
+            )
             await websocket.close(code=1008)
             return
         scopes = _scopes_for_authorization(
             websocket.headers.get("authorization")
         )
         if scopes is None or "telemetry:read" not in scopes:
+            log_event(
+                logger,
+                "WebSocket authentication failed",
+                level=logging.WARNING,
+                client=websocket.client.host if websocket.client else "unknown",
+                required_scope="telemetry:read",
+            )
             await websocket.close(code=1008)
             return
         await websocket.accept()

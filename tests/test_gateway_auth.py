@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -143,3 +144,54 @@ def test_websocket_rejects_query_token(monkeypatch) -> None:
                 pass
 
     assert error.value.code == 1008
+
+
+def test_security_headers_and_rate_limit_response(monkeypatch) -> None:
+    monkeypatch.setenv("TITAN_API_TOKEN", "test-token-32bytes-secur3")
+    app = create_gateway_app(
+        FakeLedger(),
+        FakeTelemetry(),
+        rate_limit_requests=1,
+        rate_limit_window=60,
+    )
+
+    with TestClient(app) as client:
+        first = client.get(
+            "/health",
+            headers={"Authorization": "Bearer test-token-32bytes-secur3"},
+        )
+        second = client.get(
+            "/health",
+            headers={"Authorization": "Bearer test-token-32bytes-secur3"},
+        )
+
+    assert first.status_code == 200
+    assert first.headers["x-content-type-options"] == "nosniff"
+    assert first.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in first.headers["content-security-policy"]
+    assert second.status_code == 429
+    assert second.headers["retry-after"] == "60"
+    assert second.headers["x-content-type-options"] == "nosniff"
+
+
+def test_auth_and_permission_failures_are_audited(
+    monkeypatch, caplog
+) -> None:
+    client, _ledger = make_client(monkeypatch)
+    monkeypatch.setenv(
+        "TITAN_SCOPED_TOKENS",
+        json.dumps({"submit-token-32bytes-secur3": ["tasks:submit"]}),
+    )
+
+    with caplog.at_level(logging.INFO, logger="titan.gateway"):
+        with client:
+            client.get("/health")
+            client.get(
+                "/tasks/missing",
+                headers={
+                    "Authorization": "Bearer submit-token-32bytes-secur3"
+                },
+            )
+
+    assert "Gateway authentication failed" in caplog.messages
+    assert "Gateway permission denied" in caplog.messages

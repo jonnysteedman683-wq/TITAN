@@ -193,6 +193,6 @@ Workers persist history and tool intent in `titan:checkpoint:<correlation_id>`. 
 
 Workers must be idempotent because recovery provides at-least-once delivery. Set `min_idle_ms` above the worst-case worker step timeout, and use `correlation_id` as an idempotency key for irreversible side effects.
 
-The default Python tool validates its argument schema, rejects common forbidden imports, dangerous calls, and dunder access, and applies interpreter resource limits with a scrubbed environment. The AST gate is a first line of defense, not a complete security boundary.
+The default Python tool validates its argument schema and executes code against a strict AST allowlist for imports, builtins, and methods. The Docker backend is the default and runs with no network, a read-only filesystem, dropped capabilities, `no-new-privileges`, Docker's default seccomp profile, an unprivileged user, and CPU, memory, and PID limits. Use a dedicated sandbox runner for untrusted third-party code.
 
-Set `TITAN_PYTHON_SANDBOX=docker` to use the container backend. It runs with no network, a read-only filesystem, dropped capabilities, `no-new-privileges`, an unprivileged user, and CPU, memory, and PID limits. Use a dedicated sandbox runner for untrusted third-party code; subprocess mode is intended for local smoke tests.
+Set `TITAN_PYTHON_SANDBOX=subprocess` only for local smoke tests. The Compose workers set this override explicitly because they do not provide a Docker runner; do not mount a host Docker socket into worker containers.

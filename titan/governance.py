@@ -192,6 +192,8 @@ class _ASTAllowlistVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.violations: list[str] = []
+        self._allowed_modules: set[str] = set()
+        self._allowed_names: set[str] = set()
 
     def _add_violation(self, message: str) -> None:
         self.violations.append(message)
@@ -211,34 +213,48 @@ class _ASTAllowlistVisitor(ast.NodeVisitor):
             root = alias.name.split(".")[0]
             if root not in ALLOWED_IMPORTS:
                 self._add_violation(f"Import not allowed: {alias.name}")
+            else:
+                self._allowed_modules.add(
+                    alias.asname or root
+                )
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.level:
             self._add_violation("Relative imports are forbidden")
             return
+        module_allowed = False
         if node.module:
             root = node.module.split(".")[0]
-            if root not in ALLOWED_IMPORTS:
+            module_allowed = root in ALLOWED_IMPORTS
+            if not module_allowed:
                 self._add_violation(f"Import not allowed: {node.module}")
         for alias in node.names:
             if alias.name == "*":
                 self._add_violation("Star imports are forbidden")
+            elif module_allowed:
+                self._allowed_names.add(alias.asname or alias.name)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        # Check if calling a forbidden builtin
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
-            if func_name not in ALLOWED_BUILTINS:
+            if (
+                func_name not in ALLOWED_BUILTINS
+                and func_name not in self._allowed_names
+            ):
                 self._add_violation(f"Builtin not allowed: {func_name}()")
         elif isinstance(node.func, ast.Attribute):
             attr_name = node.func.attr
-            # Block dunder attribute access
             if attr_name.startswith(FORBIDDEN_DUNDER_PREFIX):
                 self._add_violation(f"Dunder access forbidden: {attr_name}")
-            # Only allow known-safe method names
-            elif attr_name not in SAFE_METHOD_PREFIXES:
+            elif (
+                attr_name not in SAFE_METHOD_PREFIXES
+                and not (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in self._allowed_modules
+                )
+            ):
                 self._add_violation(f"Method not allowed: {attr_name}()")
         self.generic_visit(node)
 
@@ -249,7 +265,10 @@ class _ASTAllowlistVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        # Block references to dangerous builtins even without calling them
+        if node.id.startswith(FORBIDDEN_DUNDER_PREFIX) and node.id.endswith(
+            FORBIDDEN_DUNDER_PREFIX
+        ):
+            self._add_violation(f"Dunder name forbidden: {node.id}")
         if node.id in {
             "eval",
             "exec",

@@ -7,6 +7,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from uuid import uuid4
 
 from .governance import validate_python_ast
 
@@ -265,11 +266,16 @@ async def _run_python_subprocess(code: str) -> str:
         )
 
 
-def _docker_command(code: str) -> list[str]:
+def _docker_command(
+    code: str, container_name: str | None = None
+) -> list[str]:
+    name_args = ["--name", container_name] if container_name else []
     return [
         "docker",
         "run",
         "--rm",
+        "--init",
+        *name_args,
         "--network",
         "none",
         "--read-only",
@@ -277,8 +283,6 @@ def _docker_command(code: str) -> list[str]:
         "ALL",
         "--security-opt",
         "no-new-privileges",
-        "--security-opt",
-        "seccomp=unconfined",
         "--user",
         "10001:10001",
         "--memory",
@@ -307,8 +311,9 @@ def _docker_command(code: str) -> list[str]:
 
 
 async def _run_python_docker(code: str) -> str:
+    container_name = f"titan-sandbox-{uuid4().hex}"
     process = await asyncio.create_subprocess_exec(
-        *_docker_command(code),
+        *_docker_command(code, container_name),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env={
@@ -325,6 +330,22 @@ async def _run_python_docker(code: str) -> str:
     except asyncio.TimeoutError:
         process.kill()
         await process.communicate()
+        try:
+            cleanup = await asyncio.create_subprocess_exec(
+                "docker",
+                "rm",
+                "-f",
+                container_name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(cleanup.communicate(), timeout=2.0)
+            except asyncio.TimeoutError:
+                cleanup.kill()
+                await cleanup.communicate()
+        except Exception:
+            pass
         raise asyncio.TimeoutError from None
     return json.dumps(
         {
@@ -337,7 +358,7 @@ async def _run_python_docker(code: str) -> str:
 
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
-    mode = os.environ.get("TITAN_PYTHON_SANDBOX", "subprocess").lower()
+    mode = os.environ.get("TITAN_PYTHON_SANDBOX", "docker").lower()
     if mode not in {"subprocess", "docker"}:
         raise ValueError("TITAN_PYTHON_SANDBOX must be subprocess or docker")
     runner = _run_python_docker if mode == "docker" else _run_python_subprocess

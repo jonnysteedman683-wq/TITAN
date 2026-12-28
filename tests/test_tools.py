@@ -30,7 +30,8 @@ async def test_execute_enforces_tool_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_safe_python_executes_valid_code() -> None:
+async def test_run_safe_python_executes_valid_code(monkeypatch) -> None:
+    monkeypatch.setenv("TITAN_PYTHON_SANDBOX", "subprocess")
     registry = build_default_registry()
 
     result = await registry.execute(
@@ -42,6 +43,29 @@ async def test_run_safe_python_executes_valid_code() -> None:
     assert payload["exit_code"] == 0
     assert payload["stdout"] == "42"
     assert payload["stderr"] == ""
+
+
+@pytest.mark.asyncio
+async def test_default_sandbox_uses_docker(monkeypatch) -> None:
+    calls = []
+
+    async def fake_docker(code: str) -> str:
+        calls.append(("docker", code))
+        return "{}"
+
+    async def fake_subprocess(code: str) -> str:
+        calls.append(("subprocess", code))
+        return "{}"
+
+    monkeypatch.delenv("TITAN_PYTHON_SANDBOX", raising=False)
+    monkeypatch.setattr("titan.tools._run_python_docker", fake_docker)
+    monkeypatch.setattr("titan.tools._run_python_subprocess", fake_subprocess)
+    registry = build_default_registry()
+
+    result = await registry.execute("run_safe_python", {"code": "print(1)"})
+
+    assert result["ok"] is True
+    assert calls == [("docker", "print(1)")]
 
 
 @pytest.mark.asyncio
@@ -118,9 +142,14 @@ def test_docker_sandbox_disables_network_and_privileges() -> None:
     assert "--read-only" in command
     assert command[command.index("--cap-drop") + 1] == "ALL"
     assert command[command.index("--security-opt") + 1] == "no-new-privileges"
+    assert "seccomp=unconfined" not in command
+    assert "--init" in command
     assert command[command.index("--user") + 1] == "10001:10001"
     assert "--memory" in command
     assert "--cpus" in command
     assert "--pids-limit" in command
     assert "PYTHONDONTWRITEBYTECODE=1" in command
     assert "PYTHONNOUSERSITE=1" in command
+
+    named = _docker_command("print(1)", "titan-test")
+    assert named[named.index("--name") + 1] == "titan-test"
