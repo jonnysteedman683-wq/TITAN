@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import socket
 
@@ -9,12 +8,10 @@ from titan.agent import TitanAgent
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.governance import Constitution
 from titan.llm import build_llm_provider
+from titan.observability import configure_logging
 from titan.tools import build_default_registry
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
+configure_logging()
 
 
 async def main() -> None:

@@ -6,6 +6,9 @@ import uvicorn
 
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.gateway import create_gateway_app
+from titan.observability import configure_logging
+
+configure_logging()
 
 redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
 ledger = RedisStreamLedger(redis_url)

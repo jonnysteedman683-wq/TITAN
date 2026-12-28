@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from typing import Any, Protocol
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
@@ -16,6 +17,7 @@ from .envelopes import (
     event_run_id,
 )
 from .governance import Constitution
+from .observability import increment, observe, span
 from .tools import ToolRegistry
 
 logger = logging.getLogger("titan.agent")
@@ -208,6 +210,39 @@ class TitanAgent:
         return allowed_set, approved_set
 
     async def handle_task(self, envelope: EventEnvelope) -> EventEnvelope:
+        started = time.perf_counter()
+        outcome: EventEnvelope | None = None
+        try:
+            with span(
+                "titan.agent.handle_task",
+                envelope.correlation_id,
+                worker=self.agent_id,
+            ):
+                outcome = await self._handle_task(envelope)
+            return outcome
+        finally:
+            event_type = (
+                outcome.event_type
+                if outcome is not None
+                else EventType.TASK_FAILED
+            )
+            attributes = {
+                "worker": self.agent_id,
+                "outcome": event_type.value,
+            }
+            increment(
+                "titan.tasks.completed"
+                if event_type == EventType.TASK_COMPLETED
+                else "titan.tasks.failed",
+                attributes=attributes,
+            )
+            observe(
+                "titan.task.duration",
+                time.perf_counter() - started,
+                attributes,
+            )
+
+    async def _handle_task(self, envelope: EventEnvelope) -> EventEnvelope:
         checkpoint = await self._load_checkpoint(envelope)
         final_decision = checkpoint.get("final_decision")
         if isinstance(final_decision, dict):

@@ -6,7 +6,6 @@ import hmac
 import json
 import os
 from dataclasses import replace
-from uuid import uuid4
 
 from fastapi import (
     FastAPI,
@@ -21,7 +20,8 @@ from fastapi import (
 from pydantic import BaseModel
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, TaskSpec
+from .envelopes import EventEnvelope, EventType, TaskSpec, derive_event_id
+from .observability import increment, metrics_snapshot, set_gauge
 
 
 ALL_SCOPES = frozenset(
@@ -29,6 +29,7 @@ ALL_SCOPES = frozenset(
         "tasks:submit",
         "tasks:read",
         "telemetry:read",
+        "metrics:read",
         "dlq:read",
         "dlq:replay",
     }
@@ -166,6 +167,44 @@ def create_gateway_app(
         await ledger.close()
         await telemetry.close()
 
+    @app.get("/health", include_in_schema=False)
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/ready", dependencies=[Depends(require_scope("tasks:read"))])
+    async def ready() -> dict[str, str]:
+        try:
+            await ledger.client.ping()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Redis unavailable",
+            ) from exc
+        return {"status": "ready"}
+
+    @app.get(
+        "/metrics", dependencies=[Depends(require_scope("metrics:read"))]
+    )
+    async def metrics() -> dict[str, object]:
+        try:
+            groups = await ledger.client.xinfo_groups(dispatch_stream)
+        except Exception:
+            groups = []
+        for group in groups:
+            set_gauge(
+                "titan.consumer.lag",
+                float(group.get("lag", 0)),
+                {
+                    "stream": dispatch_stream,
+                    "group": str(group.get("name", "")),
+                },
+            )
+        set_gauge(
+            "titan.dlq.entries",
+            float(await ledger.client.xlen("titan:dlq")),
+        )
+        return {"metrics": metrics_snapshot()}
+
     @app.post(
         "/tasks", dependencies=[Depends(require_scope("tasks:submit"))]
     )
@@ -179,6 +218,7 @@ def create_gateway_app(
             goal=request.goal, sender=request.sender, metadata=metadata
         ).to_envelope()
         entry_id = await ledger.publish(dispatch_stream, envelope)
+        increment("titan.tasks.submitted")
         return {
             "correlation_id": envelope.correlation_id,
             "stream_entry_id": entry_id,
@@ -244,7 +284,9 @@ def create_gateway_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Invalid original_event in DLQ entry",
             ) from exc
-        replay_event_id = uuid4().hex
+        replay_event_id = derive_event_id(
+            f"{entry_id}:{original.event_id}", "replay"
+        )
         replay_payload = dict(original.payload)
         replay_payload.pop("attempt", None)
         replay_payload["run_id"] = replay_event_id
@@ -254,8 +296,21 @@ def create_gateway_app(
         await ledger.client.delete(
             f"titan:retries:{original.correlation_id}"
         )
-        new_id = await ledger.publish(dispatch_stream, replay)
+        new_id = await ledger.publish_once(dispatch_stream, replay)
+        audit = EventEnvelope(
+            event_type=EventType.TASK_REPLAYED,
+            sender="gateway",
+            correlation_id=original.correlation_id,
+            event_id=derive_event_id(replay_event_id, "audit"),
+            payload={
+                "original_dlq_entry_id": entry_id,
+                "new_stream_entry_id": new_id,
+                "replayed_event_id": replay_event_id,
+            },
+        )
+        await ledger.publish_once("titan:audit", audit)
         await ledger.client.xdel("titan:dlq", entry_id)
+        increment("titan.dlq.replayed")
         return {
             "replayed_correlation_id": original.correlation_id,
             "new_stream_entry_id": new_id,

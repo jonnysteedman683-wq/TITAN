@@ -32,6 +32,7 @@ titan/
   retry.py              Shared retry policy and durable retry scheduling
   governance.py         SOUL.md loader and AST safety validator
   llm.py                Gemini, OpenAI-compatible, and fallback providers
+  observability.py      OpenTelemetry traces, metrics, and structured logs
   cli.py                Command-line task, telemetry, status, and DLQ client
   tools.py              Async ToolRegistry and sandboxed executor
   agent.py              Autonomous Plan -> Act -> Observe worker loop
@@ -79,13 +80,19 @@ titan replay <entry_id>
 
 The CLI defaults to `http://127.0.0.1:8080`; override it with `--url` or `TITAN_GATEWAY_URL`. Telemetry watching uses the Bearer authorization header rather than placing the token in the WebSocket URL.
 
-`TITAN_API_TOKEN` remains a master token with all scopes. For scoped access, set `TITAN_SCOPED_TOKENS` to a JSON object mapping tokens to scope lists. Available scopes are `tasks:submit`, `tasks:read`, `telemetry:read`, `dlq:read`, and `dlq:replay`; insufficient scopes receive `403`, and WebSocket query tokens are rejected.
+`TITAN_API_TOKEN` remains a master token with all scopes. For scoped access, set `TITAN_SCOPED_TOKENS` to a JSON object mapping tokens to scope lists. Available scopes are `tasks:submit`, `tasks:read`, `telemetry:read`, `metrics:read`, `dlq:read`, and `dlq:replay`; insufficient scopes receive `403`, and WebSocket query tokens are rejected.
 
 Task submission accepts an `allowed_tools` list to restrict tools for that task. Tools registered with `requires_approval` also require their name in trusted task metadata's `approved_tools` list; external task submission cannot grant that approval.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs the full pytest suite on pushes to `main` and pull requests against a Redis 7.4 service container. The integration fixture continues to require and flush only DB 15.
+
+## Observability
+
+The gateway exposes `/health`, `/ready` (requiring `tasks:read`), and `/metrics` (requiring `metrics:read`). Metrics are returned as JSON snapshots from OpenTelemetry instruments, including task/LLM outcomes, latency, consumer lag, retries, and DLQ depth. Spans include the task `correlation_id`, and entrypoints emit structured JSON logs.
+
+DLQ replay writes a durable `task.replayed` event to `titan:audit`. Replay publication and audit publication are idempotent, so a retry after a Redis failure does not duplicate either record.
 
 ## Run a local cluster
 

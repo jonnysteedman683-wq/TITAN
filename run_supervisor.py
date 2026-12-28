@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.orchestrator import DEFAULT_ROUTES, TitanOrchestrator
 from titan.reaper import DeadLetterReaper, ReaperPolicy, WatchedStream
+from titan.observability import configure_logging
 from titan.retry import RetryScheduler
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
+configure_logging()
 
 
 async def main() -> None:

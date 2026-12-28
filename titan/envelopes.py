@@ -17,6 +17,7 @@ class EventType(str, Enum):
     TASK_RETRY_SCHEDULED = "task.retry_scheduled"
     TASK_DEAD_LETTERED = "task.dead_lettered"
     TASK_ESCALATED = "task.escalated"
+    TASK_REPLAYED = "task.replayed"
     TOOL_CALLED = "tool.called"
     TELEMETRY = "agent.telemetry"
     HEARTBEAT = "agent.heartbeat"

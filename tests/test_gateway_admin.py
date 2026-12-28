@@ -1,5 +1,7 @@
 from fastapi.testclient import TestClient
 
+import pytest
+
 from titan.envelopes import EventEnvelope, EventType
 from titan.gateway import create_gateway_app
 
@@ -15,6 +17,15 @@ class FakeAdminClient:
 
     async def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.states.get(key, {}))
+
+    async def ping(self) -> bool:
+        return True
+
+    async def xinfo_groups(self, stream: str) -> list[dict[str, object]]:
+        return [{"name": "workers", "lag": 3}]
+
+    async def xlen(self, stream: str) -> int:
+        return 2
 
     async def xrevrange(self, stream: str, count: int):
         assert stream == "titan:dlq"
@@ -45,6 +56,7 @@ class FakeAdminLedger:
     def __init__(self) -> None:
         self.client = FakeAdminClient()
         self.published = []
+        self.dedup = {}
 
     async def connect(self) -> None:
         pass
@@ -55,6 +67,16 @@ class FakeAdminLedger:
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         self.published.append((stream, envelope))
         return "9-0"
+
+    async def publish_once(
+        self, stream: str, envelope: EventEnvelope
+    ) -> str:
+        key = (stream, envelope.event_id)
+        if key in self.dedup:
+            return self.dedup[key]
+        entry_id = await self.publish(stream, envelope)
+        self.dedup[key] = entry_id
+        return entry_id
 
 
 class FakeAdminTelemetry:
@@ -159,6 +181,13 @@ def test_replay_dlq_entry_republishes_and_cleans_state(monkeypatch) -> None:
     ]
     assert ledger.client.deleted_entries == ["5-0"]
     assert ledger.client.dlq_entries == []
+    audit = next(
+        envelope
+        for stream, envelope in ledger.published
+        if stream == "titan:audit"
+    )
+    assert audit.event_type == EventType.TASK_REPLAYED
+    assert audit.payload["original_dlq_entry_id"] == "5-0"
 
 
 def test_replay_rejects_entry_without_original_event(monkeypatch) -> None:
@@ -175,3 +204,71 @@ def test_replay_rejects_entry_without_original_event(monkeypatch) -> None:
 
     assert response.status_code == 422
     assert ledger.published == []
+
+
+def test_health_readiness_and_metrics_endpoints(monkeypatch) -> None:
+    client, _ledger = make_client(monkeypatch)
+
+    with client:
+        health = client.get("/health")
+        unauthorized = client.get("/metrics")
+        ready = client.get("/ready", headers=AUTH)
+        metrics = client.get("/metrics", headers=AUTH)
+
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert unauthorized.status_code == 401
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready"}
+    assert metrics.status_code == 200
+    names = {
+        metric["name"] for metric in metrics.json()["metrics"]
+    }
+    assert "titan.consumer.lag" in names
+    assert "titan.dlq.entries" in names
+
+
+def test_replay_retry_is_idempotent(monkeypatch) -> None:
+    client, ledger = make_client(monkeypatch)
+    _original, entry = make_dlq_entry()
+
+    class FailOnceClient(FakeAdminClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.should_fail = True
+
+        async def xdel(self, stream: str, entry_id: str) -> None:
+            if self.should_fail:
+                self.should_fail = False
+                raise RuntimeError("Redis unavailable")
+            await super().xdel(stream, entry_id)
+
+    ledger.client = FailOnceClient()
+    ledger.client.dlq_entries = [entry]
+
+    with client:
+        with pytest.raises(RuntimeError, match="Redis unavailable"):
+            client.post("/dlq/replay/5-0", headers=AUTH)
+        response = client.post("/dlq/replay/5-0", headers=AUTH)
+
+    assert response.status_code == 200
+    assert (
+        len(
+            [
+                envelope
+                for stream, envelope in ledger.published
+                if stream == "titan:tasks:incoming"
+            ]
+        )
+        == 1
+    )
+    assert (
+        len(
+            [
+                envelope
+                for stream, envelope in ledger.published
+                if stream == "titan:audit"
+            ]
+        )
+        == 1
+    )

@@ -592,6 +592,7 @@ async def test_gateway_auth_and_dlq_replay(
             == 0
         )
         assert await ledger.client.xlen("titan:dlq") == 0
+        assert await ledger.client.xlen("titan:audit") == 1
 
 
 def test_gateway_websocket_auth(
