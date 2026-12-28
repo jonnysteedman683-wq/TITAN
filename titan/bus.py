@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, AsyncIterator
+from typing import AsyncIterator
 
 import redis.asyncio as aioredis
 
@@ -116,61 +116,58 @@ class RedisStreamLedger:
 
 
 class RedisTelemetryBus:
-    def __init__(
-        self,
-        redis_url: str = "redis://127.0.0.1:6379/0",
-        channel_prefix: str = "titan:telemetry:",
-    ) -> None:
-        self._redis_url = redis_url
-        self._channel_prefix = channel_prefix
-        self._publisher: aioredis.Redis | None = None
-        self._pubsub: Any = None
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._pub: aioredis.Redis | None = None
+        self._sub: aioredis.Redis | None = None
+        self._pubsub: aioredis.client.PubSub | None = None
 
     async def connect_publisher(self) -> None:
-        if self._publisher is None:
-            self._publisher = aioredis.from_url(
-                self._redis_url, decode_responses=True
-            )
-        await self._publisher.ping()
+        if self._pub is None:
+            self._pub = aioredis.from_url(self._url, decode_responses=True)
+        await self._pub.ping()
 
-    async def connect_subscriber(self, topic_prefix: str = "") -> None:
-        if self._publisher is None:
-            await self.connect_publisher()
+    async def connect_subscriber(self, topic_prefix: str = "agent.") -> None:
         if self._pubsub is not None:
             await self._pubsub.aclose()
-        self._pubsub = self._publisher.pubsub(ignore_subscribe_messages=True)
-        pattern = f"{self._channel_prefix}{topic_prefix}*"
-        await self._pubsub.psubscribe(pattern)
+            self._pubsub = None
+        if self._sub is not None:
+            await self._sub.aclose()
+            self._sub = None
+        self._sub = aioredis.from_url(self._url, decode_responses=True)
+        await self._sub.ping()
+        self._pubsub = self._sub.pubsub(ignore_subscribe_messages=True)
+        await self._pubsub.psubscribe(f"{topic_prefix}*")
 
     async def emit(self, topic: str, envelope: EventEnvelope) -> None:
-        if self._publisher is None:
-            await self.connect_publisher()
-        await self._publisher.publish(
-            f"{self._channel_prefix}{topic}", envelope.to_json()
-        )
+        if self._pub is None:
+            raise RuntimeError("RedisTelemetryBus publisher not connected.")
+        await self._pub.publish(topic, envelope.to_json())
 
     async def listen(self) -> AsyncIterator[tuple[str, str]]:
         if self._pubsub is None:
-            raise RuntimeError("Subscriber not connected.")
+            raise RuntimeError("RedisTelemetryBus subscriber not connected.")
         async for message in self._pubsub.listen():
-            if message.get("type") != "pmessage":
+            if message.get("type") not in ("message", "pmessage"):
                 continue
-            channel = message["channel"]
-            data = message["data"]
+            channel = message.get("channel", "")
+            data = message.get("data", "")
             if isinstance(channel, bytes):
                 channel = channel.decode("utf-8")
             if isinstance(data, bytes):
                 data = data.decode("utf-8")
-            if channel.startswith(self._channel_prefix):
-                topic = channel[len(self._channel_prefix) :]
-            else:
-                topic = channel
-            yield topic, data
+            yield str(channel), str(data)
 
-    async def aclose(self) -> None:
+    async def close(self) -> None:
         if self._pubsub is not None:
             await self._pubsub.aclose()
             self._pubsub = None
-        if self._publisher is not None:
-            await self._publisher.aclose()
-            self._publisher = None
+        if self._sub is not None:
+            await self._sub.aclose()
+            self._sub = None
+        if self._pub is not None:
+            await self._pub.aclose()
+            self._pub = None
+
+    async def aclose(self) -> None:
+        await self.close()

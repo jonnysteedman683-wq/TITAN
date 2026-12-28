@@ -63,7 +63,7 @@ async def run_cluster(
             task.cancel()
         await asyncio.gather(*agent_tasks, return_exceptions=True)
         await ledger.close()
-        await telemetry.aclose()
+        await telemetry.close()
         if hasattr(provider, "aclose"):
             await provider.aclose()
 

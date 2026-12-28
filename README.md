@@ -106,6 +106,23 @@ curl -X POST http://127.0.0.1:8080/tasks \
   -d '{"goal":"Write a Python script that computes the first 10 Fibonacci numbers"}'
 ```
 
+## Task status and DLQ operations
+
+All gateway administration routes require the same Bearer token. Poll a task, inspect the DLQ, or replay a replayable entry with:
+
+```bash
+curl "http://127.0.0.1:8080/tasks/${CORRELATION_ID}" \
+  -H "Authorization: Bearer ${TITAN_API_TOKEN}"
+
+curl "http://127.0.0.1:8080/dlq?count=20" \
+  -H "Authorization: Bearer ${TITAN_API_TOKEN}"
+
+curl -X POST "http://127.0.0.1:8080/dlq/replay/<entry_id>" \
+  -H "Authorization: Bearer ${TITAN_API_TOKEN}"
+```
+
+Replay resets `titan:retries:<correlation_id>`, republishes the original envelope to the gateway's dispatch stream, and removes the DLQ entry only after a successful publish.
+
 ## Recovery and sandboxing
 
 All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `DeadLetterReaper` uses `XAUTOCLAIM` to recover stalled entries, stores explicit attempt counts, schedules exponential backoff with jitter in `titan:retry_schedule`, and atomically pops due retries with Lua. Exhausted retries are preserved in `titan:dlq` and escalated through `titan:escalations`.
