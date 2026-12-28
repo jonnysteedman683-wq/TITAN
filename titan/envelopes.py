@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -19,6 +20,12 @@ class EventType(str, Enum):
     TOOL_CALLED = "tool.called"
     TELEMETRY = "agent.telemetry"
     HEARTBEAT = "agent.heartbeat"
+
+
+def derive_event_id(source_event_id: str, purpose: str) -> str:
+    return hashlib.sha256(
+        f"{source_event_id}:{purpose}".encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass(slots=True)

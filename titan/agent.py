@@ -6,7 +6,7 @@ import logging
 from typing import Any, Protocol
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, EventType
+from .envelopes import EventEnvelope, EventType, derive_event_id
 from .governance import Constitution
 from .tools import ToolRegistry
 
@@ -137,24 +137,42 @@ class TitanAgent:
                 self.agent_id,
             ):
                 try:
-                    outcome = await self.handle_task(envelope)
-                    await self.ledger.publish(self.results_stream, outcome)
-                except Exception as exc:
-                    logger.exception(
-                        "Task %s crashed on %s",
-                        envelope.correlation_id,
-                        self.agent_id,
+                    result_event_id = derive_event_id(
+                        envelope.event_id, "result"
                     )
-                    error = EventEnvelope(
-                        event_type=EventType.TASK_FAILED,
-                        sender=self.agent_id,
-                        correlation_id=envelope.correlation_id,
-                        payload={"error": str(exc)},
-                    )
-                    await self.ledger.publish(self.results_stream, error)
-                finally:
+                    if (
+                        await self.ledger.published_entry_id(
+                            self.results_stream, result_event_id
+                        )
+                        is None
+                    ):
+                        try:
+                            outcome = await self.handle_task(envelope)
+                        except Exception as exc:
+                            logger.exception(
+                                "Task %s crashed on %s",
+                                envelope.correlation_id,
+                                self.agent_id,
+                            )
+                            outcome = EventEnvelope(
+                                event_type=EventType.TASK_FAILED,
+                                sender=self.agent_id,
+                                correlation_id=envelope.correlation_id,
+                                event_id=result_event_id,
+                                payload={"error": str(exc)},
+                            )
+                        else:
+                            outcome.event_id = result_event_id
+                        await self.ledger.publish_once(
+                            self.results_stream, outcome
+                        )
                     await self.ledger.ack(
                         self.inbox_stream, self.consumer_group, entry_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Task %s was not acknowledged; leaving entry pending",
+                        envelope.correlation_id,
                     )
         finally:
             heartbeat_task.cancel()

@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from titan.agent import TitanAgent
-from titan.envelopes import EventEnvelope, EventType
+from titan.envelopes import EventEnvelope, EventType, derive_event_id
 from titan.governance import Constitution
 from titan.tools import ToolRegistry
 
@@ -15,10 +15,26 @@ class FakeLedger:
         self.entries = list(entries)
         self.published = []
         self.acknowledged = []
+        self.dedup = {}
 
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         self.published.append((stream, envelope))
         return "1-0"
+
+    async def publish_once(
+        self, stream: str, envelope: EventEnvelope
+    ) -> str:
+        key = (stream, envelope.event_id)
+        if key in self.dedup:
+            return self.dedup[key]
+        entry_id = await self.publish(stream, envelope)
+        self.dedup[key] = entry_id
+        return entry_id
+
+    async def published_entry_id(
+        self, stream: str, event_id: str
+    ) -> str | None:
+        return self.dedup.get((stream, event_id))
 
     async def ack(self, stream: str, group: str, entry_id: str) -> None:
         self.acknowledged.append((stream, group, entry_id))
@@ -138,3 +154,52 @@ async def test_handle_task_rejects_invalid_llm_action() -> None:
 
     assert outcome.event_type == EventType.TASK_FAILED
     assert "Invalid LLM action" in outcome.payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_leaves_entry_pending_when_result_publish_fails() -> None:
+    class PublishFailureLedger(FakeLedger):
+        async def publish_once(
+            self, stream: str, envelope: EventEnvelope
+        ) -> str:
+            raise RuntimeError("Redis unavailable")
+
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        payload={"goal": "finish"},
+    )
+    ledger = PublishFailureLedger([("1-0", envelope)])
+    agent = make_agent(
+        ledger,
+        FakeLLM([{"action": "final", "content": "done"}]),
+        ToolRegistry(),
+    )
+
+    await agent.run()
+
+    assert ledger.acknowledged == []
+    assert ledger.published == []
+
+
+@pytest.mark.asyncio
+async def test_run_skips_execution_when_result_was_already_published() -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        payload={"goal": "finish"},
+        event_id="assigned-event",
+    )
+    ledger = FakeLedger([("1-0", envelope)])
+    result_event_id = derive_event_id(envelope.event_id, "result")
+    ledger.dedup[("titan:results", result_event_id)] = "7-0"
+    llm = FakeLLM([])
+    agent = make_agent(ledger, llm, ToolRegistry())
+
+    await agent.run()
+
+    assert llm.histories == []
+    assert ledger.published == []
+    assert ledger.acknowledged == [
+        ("titan:tasks:worker", "titan-workers", "1-0")
+    ]

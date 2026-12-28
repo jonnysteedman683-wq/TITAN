@@ -1,6 +1,11 @@
 import json
 
-from titan.envelopes import EventEnvelope, EventType, TaskSpec
+from titan.envelopes import (
+    EventEnvelope,
+    EventType,
+    TaskSpec,
+    derive_event_id,
+)
 
 
 def test_redis_fields_round_trip() -> None:
@@ -48,3 +53,12 @@ def test_task_spec_builds_submission_envelope() -> None:
         "goal": "test goal",
         "metadata": {"priority": 1},
     }
+
+
+def test_derive_event_id_is_deterministic_and_purpose_specific() -> None:
+    assert derive_event_id("source-event", "result") == derive_event_id(
+        "source-event", "result"
+    )
+    assert derive_event_id("source-event", "result") != derive_event_id(
+        "source-event", "assigned"
+    )

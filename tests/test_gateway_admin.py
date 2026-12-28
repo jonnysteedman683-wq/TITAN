@@ -147,6 +147,7 @@ def test_replay_dlq_entry_republishes_and_cleans_state(monkeypatch) -> None:
     }
     assert ledger.published[0][0] == "titan:tasks:incoming"
     assert ledger.published[0][1].correlation_id == original.correlation_id
+    assert ledger.published[0][1].event_id != original.event_id
     assert ledger.client.deleted_keys == [
         "titan:retries:correlation-replay"
     ]
