@@ -165,7 +165,13 @@ def create_gateway_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Invalid original_event in DLQ entry",
             ) from exc
-        replay = replace(original, event_id=uuid4().hex)
+        replay_event_id = uuid4().hex
+        replay_payload = dict(original.payload)
+        replay_payload.pop("attempt", None)
+        replay_payload["run_id"] = replay_event_id
+        replay = replace(
+            original, event_id=replay_event_id, payload=replay_payload
+        )
         await ledger.client.delete(
             f"titan:retries:{original.correlation_id}"
         )

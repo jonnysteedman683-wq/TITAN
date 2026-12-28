@@ -7,6 +7,7 @@ import os
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.orchestrator import DEFAULT_ROUTES, TitanOrchestrator
 from titan.reaper import DeadLetterReaper, ReaperPolicy, WatchedStream
+from titan.retry import RetryScheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,7 +21,19 @@ async def main() -> None:
     telemetry = RedisTelemetryBus(redis_url)
     await ledger.connect()
     await telemetry.connect_publisher()
-    orchestrator = TitanOrchestrator(ledger=ledger, telemetry=telemetry)
+    policy = ReaperPolicy(
+        min_idle_ms=30_000,
+        max_retries=3,
+        base_backoff_s=2.0,
+        max_backoff_s=60.0,
+    )
+    scheduler = RetryScheduler(ledger, policy)
+    orchestrator = TitanOrchestrator(
+        ledger=ledger,
+        telemetry=telemetry,
+        retry_policy=policy,
+        retry_scheduler=scheduler,
+    )
     watched = [
         WatchedStream(stream=route.stream, consumer_group=route.consumer_group)
         for route in DEFAULT_ROUTES
@@ -35,12 +48,8 @@ async def main() -> None:
         telemetry=telemetry,
         orchestrator=orchestrator,
         watched_streams=watched,
-        policy=ReaperPolicy(
-            min_idle_ms=30_000,
-            max_retries=3,
-            base_backoff_s=2.0,
-            max_backoff_s=60.0,
-        ),
+        policy=policy,
+        retry_scheduler=scheduler,
     )
     try:
         await asyncio.gather(orchestrator.run(), reaper.run())

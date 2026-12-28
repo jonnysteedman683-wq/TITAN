@@ -28,6 +28,8 @@ run_worker.py           Container worker entrypoint
 titan/
   envelopes.py          Canonical EventEnvelope, TaskSpec, and EventType schemas
   bus.py                Redis Streams ledger and Redis Pub/Sub telemetry
+  checkpoints.py        Durable agent history and tool-intent checkpoints
+  retry.py              Shared retry policy and durable retry scheduling
   governance.py         SOUL.md loader and AST safety validator
   llm.py                Gemini, OpenAI-compatible, and fallback providers
   cli.py                Command-line task, telemetry, status, and DLQ client
@@ -153,13 +155,15 @@ curl -X POST "http://127.0.0.1:8080/dlq/replay/<entry_id>" \
   -H "Authorization: Bearer ${TITAN_API_TOKEN}"
 ```
 
-Replay resets `titan:retries:<correlation_id>`, republishes the original envelope to the gateway's dispatch stream, and removes the DLQ entry only after a successful publish.
+Replay resets `titan:retries:<correlation_id>`, assigns a fresh run and event ID, clears the attempt counter, republishes the original envelope to the gateway's dispatch stream, and removes the DLQ entry only after a successful publish.
 
 ## Recovery and sandboxing
 
-All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `DeadLetterReaper` uses `XAUTOCLAIM` to recover stalled entries, stores explicit attempt counts, schedules exponential backoff with jitter in `titan:retry_schedule`, and atomically pops due retries with Lua. Exhausted retries are preserved in `titan:dlq` and escalated through `titan:escalations`.
+All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `DeadLetterReaper` uses `XAUTOCLAIM` to recover stalled entries, schedules exponential backoff with jitter in `titan:retry_schedule`, and removes a due retry only after its republish and state update succeed. Exhausted retries are preserved in `titan:dlq` and escalated through `titan:escalations`.
 
-Consumers acknowledge entries only after durable result or state publishing. Assignment, result, and escalation events use deterministic derived IDs with atomic publish-once deduplication; malformed entries are preserved in the DLQ, and DLQ replay assigns a fresh event ID. Stream-event deduplication does not make external tool side effects exactly-once.
+Consumers acknowledge entries only after durable result or state publishing. Assignment, result, and escalation events use deterministic derived IDs with atomic publish-once deduplication; malformed entries are preserved in the DLQ, and DLQ replay assigns a fresh run and event ID. Stream-event deduplication does not make external tool side effects exactly-once.
+
+Workers persist history and tool intent in `titan:checkpoint:<correlation_id>`. A stable `run_id` connects delivery attempts while attempt-specific event IDs prevent retry suppression. Completed steps resume without repeating tools; an interrupted tool intent is escalated for reconciliation instead of being executed blindly again.
 
 Workers must be idempotent because recovery provides at-least-once delivery. Set `min_idle_ms` above the worst-case worker step timeout, and use `correlation_id` as an idempotency key for irreversible side effects.
 

@@ -6,7 +6,15 @@ import logging
 from typing import Any, Protocol
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, EventType, derive_event_id
+from .checkpoints import CheckpointStore
+from .envelopes import (
+    EventEnvelope,
+    EventType,
+    derive_event_id,
+    derive_result_event_id,
+    event_attempt,
+    event_run_id,
+)
 from .governance import Constitution
 from .tools import ToolRegistry
 
@@ -36,6 +44,7 @@ class TitanAgent:
         results_stream: str = "titan:results",
         consumer_group: str = "titan-workers",
         max_steps: int = 8,
+        checkpoint_store: CheckpointStore | None = None,
     ) -> None:
         self.agent_id = agent_id
         self.ledger = ledger
@@ -47,6 +56,9 @@ class TitanAgent:
         self.results_stream = results_stream
         self.consumer_group = consumer_group
         self.max_steps = max_steps
+        self.checkpoint_store = checkpoint_store or CheckpointStore(
+            ledger.client
+        )
 
     async def _emit_telemetry(
         self, kind: str, data: dict[str, Any], corr_id: str
@@ -65,32 +77,183 @@ class TitanAgent:
             f"agent.telemetry.{self.agent_id}", envelope
         )
 
+    def _initial_checkpoint(
+        self, envelope: EventEnvelope
+    ) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "run_id": event_run_id(envelope),
+            "history": [
+                {"role": "user", "content": envelope.payload.get("goal", "")}
+            ],
+            "next_step": 1,
+            "pending_tool": None,
+            "final_decision": None,
+            "final_step": 0,
+        }
+
+    async def _load_checkpoint(
+        self, envelope: EventEnvelope
+    ) -> dict[str, Any]:
+        checkpoint = await self.checkpoint_store.load(
+            envelope.correlation_id
+        )
+        if (
+            checkpoint is None
+            or checkpoint.get("run_id") != event_run_id(envelope)
+        ):
+            return self._initial_checkpoint(envelope)
+        checkpoint.setdefault(
+            "history",
+            [{"role": "user", "content": envelope.payload.get("goal", "")}],
+        )
+        checkpoint.setdefault("next_step", 1)
+        checkpoint.setdefault("pending_tool", None)
+        checkpoint.setdefault("final_decision", None)
+        checkpoint.setdefault("final_step", 0)
+        return checkpoint
+
+    async def _save_checkpoint(
+        self, envelope: EventEnvelope, checkpoint: dict[str, Any]
+    ) -> None:
+        await self.checkpoint_store.save(envelope.correlation_id, checkpoint)
+
+    def _failure(
+        self,
+        envelope: EventEnvelope,
+        error: str,
+        *,
+        retryable: bool,
+        error_type: str,
+    ) -> EventEnvelope:
+        attempt = event_attempt(envelope)
+        payload: dict[str, Any] = {
+            "error": error,
+            "retryable": retryable,
+            "error_type": error_type,
+            "attempts": attempt,
+        }
+        if retryable:
+            payload["original_event"] = envelope.to_redis_fields()
+            payload["source_stream"] = self.inbox_stream
+        return EventEnvelope(
+            event_type=EventType.TASK_FAILED,
+            sender=self.agent_id,
+            correlation_id=envelope.correlation_id,
+            event_id=derive_event_id(
+                envelope.event_id, f"failure:{error_type}:{attempt}"
+            ),
+            payload=payload,
+        )
+
+    def _completed(
+        self,
+        envelope: EventEnvelope,
+        decision: dict[str, Any],
+        step: int,
+    ) -> EventEnvelope:
+        return EventEnvelope(
+            event_type=EventType.TASK_COMPLETED,
+            sender=self.agent_id,
+            correlation_id=envelope.correlation_id,
+            event_id=derive_event_id(
+                envelope.event_id, f"completed:{step}"
+            ),
+            payload={
+                "result": decision.get("content", ""),
+                "steps": step,
+            },
+        )
+
+    async def _clear_checkpoint_if_complete(
+        self, envelope: EventEnvelope
+    ) -> None:
+        try:
+            checkpoint = await self.checkpoint_store.load(
+                envelope.correlation_id
+            )
+            if (
+                checkpoint
+                and checkpoint.get("run_id") == event_run_id(envelope)
+                and checkpoint.get("final_decision") is not None
+            ):
+                await self.checkpoint_store.clear(envelope.correlation_id)
+        except Exception:
+            logger.exception(
+                "Failed to clear checkpoint for %s", envelope.correlation_id
+            )
+
     async def handle_task(self, envelope: EventEnvelope) -> EventEnvelope:
-        goal = envelope.payload.get("goal", "")
-        history: list[dict[str, Any]] = [
-            {"role": "user", "content": goal}
-        ]
+        checkpoint = await self._load_checkpoint(envelope)
+        final_decision = checkpoint.get("final_decision")
+        if isinstance(final_decision, dict):
+            return self._completed(
+                envelope,
+                final_decision,
+                int(checkpoint.get("final_step", checkpoint["next_step"])),
+            )
+        pending_tool = checkpoint.get("pending_tool")
+        if isinstance(pending_tool, dict):
+            return self._failure(
+                envelope,
+                f"Tool {pending_tool.get('name', 'unknown')} was interrupted; "
+                "reconcile its side effects before retrying",
+                retryable=False,
+                error_type="interrupted_tool",
+            )
+
+        history = checkpoint["history"]
         schemas = self.tools.list_schemas()
-        for step in range(1, self.max_steps + 1):
+        for step in range(int(checkpoint["next_step"]), self.max_steps + 1):
+            checkpoint["next_step"] = step
+            await self._save_checkpoint(envelope, checkpoint)
             await self._emit_telemetry(
                 "step_start", {"step": step}, envelope.correlation_id
             )
-            decision = await self.llm.decide(
-                self.constitution.content, history, schemas
-            )
-            if decision.get("action") == "final":
-                return EventEnvelope(
-                    event_type=EventType.TASK_COMPLETED,
-                    sender=self.agent_id,
-                    correlation_id=envelope.correlation_id,
-                    payload={
-                        "result": decision.get("content", ""),
-                        "steps": step,
-                    },
+            try:
+                decision = await self.llm.decide(
+                    self.constitution.content, history, schemas
                 )
-            if decision.get("action") == "tool":
-                name = decision["name"]
+            except Exception as exc:
+                return self._failure(
+                    envelope,
+                    str(exc),
+                    retryable=True,
+                    error_type="llm_provider",
+                )
+            if not isinstance(decision, dict):
+                return self._failure(
+                    envelope,
+                    "LLM decision must be an object",
+                    retryable=False,
+                    error_type="invalid_action",
+                )
+            action = decision.get("action")
+            if action == "final":
+                checkpoint["final_decision"] = decision
+                checkpoint["final_step"] = step
+                checkpoint["next_step"] = step
+                await self._save_checkpoint(envelope, checkpoint)
+                return self._completed(envelope, decision, step)
+            if action == "tool":
+                name = decision.get("name")
                 arguments = decision.get("args", {})
+                if not isinstance(name, str) or not isinstance(
+                    arguments, dict
+                ):
+                    return self._failure(
+                        envelope,
+                        "Tool action requires a name and object args",
+                        retryable=False,
+                        error_type="invalid_action",
+                    )
+                checkpoint["pending_tool"] = {
+                    "name": name,
+                    "args": arguments,
+                    "step": step,
+                }
+                checkpoint["next_step"] = step
+                await self._save_checkpoint(envelope, checkpoint)
                 tool_output = await self.tools.execute(name, arguments)
                 history.append(
                     {
@@ -105,27 +268,39 @@ class TitanAgent:
                         "content": tool_output,
                     }
                 )
+                checkpoint["history"] = history
+                checkpoint["pending_tool"] = None
+                checkpoint["next_step"] = step + 1
+                await self._save_checkpoint(envelope, checkpoint)
                 await self._emit_telemetry(
                     "tool_executed",
                     {"tool": name, "ok": tool_output.get("ok", False)},
                     envelope.correlation_id,
                 )
+                if (
+                    not tool_output.get("ok", False)
+                    and tool_output.get("retryable", False)
+                ):
+                    return self._failure(
+                        envelope,
+                        str(tool_output.get("error", "Tool failed")),
+                        retryable=True,
+                        error_type=str(
+                            tool_output.get("error_type", "tool_error")
+                        ),
+                    )
                 continue
-            return EventEnvelope(
-                event_type=EventType.TASK_FAILED,
-                sender=self.agent_id,
-                correlation_id=envelope.correlation_id,
-                payload={
-                    "error": f"Invalid LLM action: {decision.get('action')}"
-                },
+            return self._failure(
+                envelope,
+                f"Invalid LLM action: {action}",
+                retryable=False,
+                error_type="invalid_action",
             )
-        return EventEnvelope(
-            event_type=EventType.TASK_FAILED,
-            sender=self.agent_id,
-            correlation_id=envelope.correlation_id,
-            payload={
-                "error": f"Exceeded max_steps ({self.max_steps})"
-            },
+        return self._failure(
+            envelope,
+            f"Exceeded max_steps ({self.max_steps})",
+            retryable=False,
+            error_type="max_steps",
         )
 
     async def run(self) -> None:
@@ -137,9 +312,7 @@ class TitanAgent:
                 self.agent_id,
             ):
                 try:
-                    result_event_id = derive_event_id(
-                        envelope.event_id, "result"
-                    )
+                    result_event_id = derive_result_event_id(envelope)
                     if (
                         await self.ledger.published_entry_id(
                             self.results_stream, result_event_id
@@ -154,21 +327,20 @@ class TitanAgent:
                                 envelope.correlation_id,
                                 self.agent_id,
                             )
-                            outcome = EventEnvelope(
-                                event_type=EventType.TASK_FAILED,
-                                sender=self.agent_id,
-                                correlation_id=envelope.correlation_id,
-                                event_id=result_event_id,
-                                payload={"error": str(exc)},
+                            outcome = self._failure(
+                                envelope,
+                                str(exc),
+                                retryable=True,
+                                error_type="worker_error",
                             )
-                        else:
-                            outcome.event_id = result_event_id
+                        outcome.event_id = result_event_id
                         await self.ledger.publish_once(
                             self.results_stream, outcome
                         )
                     await self.ledger.ack(
                         self.inbox_stream, self.consumer_group, entry_id
                     )
+                    await self._clear_checkpoint_if_complete(envelope)
                 except Exception:
                     logger.exception(
                         "Task %s was not acknowledged; leaving entry pending",

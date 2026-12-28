@@ -4,7 +4,6 @@ import pytest
 
 from titan.envelopes import EventEnvelope, EventType
 from titan.reaper import (
-    POP_DUE_RETRIES_LUA,
     DeadLetterReaper,
     ReaperPolicy,
     WatchedStream,
@@ -24,15 +23,19 @@ class FakeRedisClient:
         self.attempts = {}
         self.expirations = {}
         self.zadd_calls = []
+        self.zrange_calls = []
+        self.zrem_calls = []
         self.claim_responses = []
         self.claim_calls = []
-        self.loaded_scripts = []
-        self.evalsha_calls = []
         self.due_items = []
 
     async def hincrby(self, key: str, field: str, amount: int) -> int:
         self.attempts[key] = self.attempts.get(key, 0) + amount
         return self.attempts[key]
+
+    async def hset(self, key: str, mapping: dict[str, str]) -> None:
+        if "attempts" in mapping:
+            self.attempts[key] = int(mapping["attempts"])
 
     async def expire(self, key: str, ttl: int) -> None:
         self.expirations[key] = ttl
@@ -40,19 +43,19 @@ class FakeRedisClient:
     async def zadd(self, key: str, mapping: dict[str, float]) -> None:
         self.zadd_calls.append((key, mapping))
 
+    async def zrangebyscore(self, *args, **kwargs):
+        self.zrange_calls.append((args, kwargs))
+        return self.due_items
+
+    async def zrem(self, key: str, member: str) -> None:
+        self.zrem_calls.append((key, member))
+        self.due_items = [item for item in self.due_items if item != member]
+
     async def xautoclaim(self, **kwargs):
         self.claim_calls.append(kwargs)
         if self.claim_responses:
             return self.claim_responses.pop(0)
         return "0-0", [], []
-
-    async def script_load(self, script: str) -> str:
-        self.loaded_scripts.append(script)
-        return "lua-sha"
-
-    async def evalsha(self, *args):
-        self.evalsha_calls.append(args)
-        return self.due_items
 
 
 class FakeLedger:
@@ -61,6 +64,7 @@ class FakeLedger:
         self.published = []
         self.acknowledged = []
         self.groups = []
+        self.dedup = {}
 
     async def ensure_group(self, stream: str, group: str) -> None:
         self.groups.append((stream, group))
@@ -68,6 +72,16 @@ class FakeLedger:
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         self.published.append((stream, envelope))
         return "1-0"
+
+    async def publish_once(
+        self, stream: str, envelope: EventEnvelope
+    ) -> str:
+        key = (stream, envelope.event_id)
+        if key in self.dedup:
+            return self.dedup[key]
+        entry_id = await self.publish(stream, envelope)
+        self.dedup[key] = entry_id
+        return entry_id
 
     async def ack(self, stream: str, group: str, entry_id: str) -> None:
         self.acknowledged.append((stream, group, entry_id))
@@ -152,7 +166,7 @@ async def test_reclaimed_entry_escalates_after_retry_limit() -> None:
         ReaperPolicy(max_retries=1, jitter_ratio=0)
     )
     envelope = make_envelope()
-    ledger.client.attempts["titan:retries:correlation-test"] = 1
+    envelope.payload["attempt"] = 1
 
     await reaper._handle_reclaimed_entry(
         target, "1-0", envelope.to_redis_fields()
@@ -190,7 +204,7 @@ async def test_reap_stream_once_follows_claim_cursor() -> None:
 
 
 @pytest.mark.asyncio
-async def test_due_retry_dispatch_uses_lua_and_republishes_envelope() -> None:
+async def test_due_retry_dispatch_republishes_envelope() -> None:
     reaper, ledger, _, orchestrator, target = make_reaper()
     envelope = make_envelope()
     item = {
@@ -198,19 +212,19 @@ async def test_due_retry_dispatch_uses_lua_and_republishes_envelope() -> None:
         "attempt": 2,
         "envelope": envelope.to_redis_fields(),
     }
-    ledger.client.due_items = [json.dumps(item)]
+    raw = json.dumps(item)
+    ledger.client.due_items = [raw]
 
     dispatched = await reaper.dispatch_due_retries_once()
 
     assert dispatched == 1
-    assert ledger.client.loaded_scripts == [POP_DUE_RETRIES_LUA]
-    assert ledger.client.evalsha_calls[0][1:3] == (
-        1,
-        "titan:retry_schedule",
-    )
+    assert len(ledger.client.zrange_calls) == 1
+    assert ledger.client.zrem_calls == [("titan:retry_schedule", raw)]
     stream, republished = ledger.published[0]
     assert stream == target.stream
     assert republished.payload["attempt"] == 2
+    assert republished.payload["run_id"] == envelope.event_id
+    assert republished.event_id != envelope.event_id
     assert orchestrator.states[0][1] == {
         "status": "requeued",
         "attempt": "2",

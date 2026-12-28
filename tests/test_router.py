@@ -1,5 +1,8 @@
+import json
+
 from titan.envelopes import EventEnvelope, EventType
 from titan.orchestrator import TitanOrchestrator
+from titan.retry import RetryPolicy
 
 
 class FakeTelemetry:
@@ -14,12 +17,16 @@ class FakeHashClient:
     def __init__(self) -> None:
         self.hashes = {}
         self.expirations = {}
+        self.zsets = {}
 
     async def hset(self, key: str, mapping: dict[str, str]) -> None:
         self.hashes.setdefault(key, {}).update(mapping)
 
     async def expire(self, key: str, ttl: int) -> None:
         self.expirations[key] = ttl
+
+    async def zadd(self, key: str, mapping: dict[str, float]) -> None:
+        self.zsets.setdefault(key, {}).update(mapping)
 
     async def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))
@@ -199,3 +206,96 @@ async def test_results_loop_leaves_entry_pending_when_state_fails() -> None:
     await orchestrator._results_loop()
 
     assert ledger.acknowledged == []
+
+
+async def test_results_loop_schedules_retryable_failure() -> None:
+    original = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        correlation_id="correlation-retry",
+        event_id="delivery-0",
+        payload={
+            "goal": "fix a bug",
+            "run_id": "run-retry",
+            "target_stream": "titan:tasks:code",
+            "attempt": 0,
+        },
+    )
+    result = EventEnvelope(
+        event_type=EventType.TASK_FAILED,
+        sender="worker-test",
+        correlation_id=original.correlation_id,
+        event_id="result-0",
+        payload={
+            "error": "LLM unavailable",
+            "retryable": True,
+            "attempts": 0,
+            "source_stream": "titan:tasks:code",
+            "original_event": original.to_redis_fields(),
+        },
+    )
+    ledger = FakeLedger(results=[("2-0", result)])
+    orchestrator = TitanOrchestrator(
+        ledger,
+        retry_policy=RetryPolicy(
+            max_retries=2, base_backoff_s=0, jitter_ratio=0
+        ),
+    )
+
+    await orchestrator._results_loop()
+
+    state = await orchestrator.get_task_state(original.correlation_id)
+    assert state["status"] == "retry_scheduled"
+    assert state["attempt"] == "1"
+    scheduled = ledger.client.zsets["titan:retry_schedule"]
+    assert len(scheduled) == 1
+    member = json.loads(next(iter(scheduled)))
+    assert member["attempt"] == 1
+    assert member["target_stream"] == "titan:tasks:code"
+    original_fields = member["envelope"]
+    assert json.loads(original_fields["payload"])["run_id"] == "run-retry"
+    assert ledger.acknowledged == [
+        ("titan:results", "titan-result-supervisors", "2-0")
+    ]
+
+
+async def test_results_loop_dead_letters_when_retry_limit_is_exhausted() -> None:
+    original = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        correlation_id="correlation-exhausted",
+        event_id="delivery-2",
+        payload={
+            "goal": "fix a bug",
+            "run_id": "run-exhausted",
+            "target_stream": "titan:tasks:code",
+            "attempt": 2,
+        },
+    )
+    result = EventEnvelope(
+        event_type=EventType.TASK_FAILED,
+        sender="worker-test",
+        correlation_id=original.correlation_id,
+        event_id="result-2",
+        payload={
+            "error": "LLM unavailable",
+            "retryable": True,
+            "attempts": 2,
+            "source_stream": "titan:tasks:code",
+            "original_event": original.to_redis_fields(),
+        },
+    )
+    ledger = FakeLedger(results=[("2-0", result)])
+    orchestrator = TitanOrchestrator(
+        ledger,
+        retry_policy=RetryPolicy(max_retries=2, jitter_ratio=0),
+    )
+
+    await orchestrator._results_loop()
+
+    streams = [stream for stream, _envelope in ledger.published]
+    assert "titan:dlq" in streams
+    assert "titan:escalations" in streams
+    state = await orchestrator.get_task_state(original.correlation_id)
+    assert state["status"] == "escalated"
+    assert ledger.client.zsets == {}

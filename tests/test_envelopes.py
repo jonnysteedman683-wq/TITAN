@@ -5,6 +5,8 @@ from titan.envelopes import (
     EventType,
     TaskSpec,
     derive_event_id,
+    derive_result_event_id,
+    event_run_id,
 )
 
 
@@ -62,3 +64,20 @@ def test_derive_event_id_is_deterministic_and_purpose_specific() -> None:
     assert derive_event_id("source-event", "result") != derive_event_id(
         "source-event", "assigned"
     )
+
+
+def test_result_identity_is_stable_across_delivery_and_attempt_aware() -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="test",
+        payload={"run_id": "run-1", "attempt": 0},
+        event_id="delivery-0",
+    )
+    first = derive_result_event_id(envelope)
+
+    envelope.event_id = "delivery-1"
+    assert event_run_id(envelope) == "run-1"
+    assert derive_result_event_id(envelope) == first
+
+    envelope.payload["attempt"] = 1
+    assert derive_result_event_id(envelope) != first

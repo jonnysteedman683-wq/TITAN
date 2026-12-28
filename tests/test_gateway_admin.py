@@ -80,7 +80,11 @@ def make_dlq_entry() -> tuple[EventEnvelope, tuple[str, dict[str, str]]]:
     original = EventEnvelope(
         event_type=EventType.TASK_SUBMITTED,
         sender="test-client",
-        payload={"goal": "retry this task"},
+        payload={
+            "goal": "retry this task",
+            "attempt": 2,
+            "run_id": "old-run",
+        },
         correlation_id="correlation-replay",
     )
     dead_letter = EventEnvelope(
@@ -148,6 +152,8 @@ def test_replay_dlq_entry_republishes_and_cleans_state(monkeypatch) -> None:
     assert ledger.published[0][0] == "titan:tasks:incoming"
     assert ledger.published[0][1].correlation_id == original.correlation_id
     assert ledger.published[0][1].event_id != original.event_id
+    assert ledger.published[0][1].payload["run_id"] != "old-run"
+    assert "attempt" not in ledger.published[0][1].payload
     assert ledger.client.deleted_keys == [
         "titan:retries:correlation-replay"
     ]

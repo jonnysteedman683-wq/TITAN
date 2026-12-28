@@ -67,6 +67,23 @@ class EventEnvelope:
         return json.dumps(data, separators=(",", ":"))
 
 
+def event_attempt(envelope: EventEnvelope) -> int:
+    try:
+        return max(0, int(envelope.payload.get("attempt", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def event_run_id(envelope: EventEnvelope) -> str:
+    return str(envelope.payload.get("run_id") or envelope.event_id)
+
+
+def derive_result_event_id(envelope: EventEnvelope) -> str:
+    return derive_event_id(
+        event_run_id(envelope), f"result:{event_attempt(envelope)}"
+    )
+
+
 @dataclass(slots=True)
 class TaskSpec:
     goal: str
