@@ -24,33 +24,99 @@ from .bus import RedisStreamLedger, RedisTelemetryBus
 from .envelopes import EventEnvelope, TaskSpec
 
 
+ALL_SCOPES = frozenset(
+    {
+        "tasks:submit",
+        "tasks:read",
+        "telemetry:read",
+        "dlq:read",
+        "dlq:replay",
+    }
+)
+
+
 class TaskRequest(BaseModel):
     goal: str
     sender: str = "api-client"
+    allowed_tools: list[str] | None = None
 
 
-def _expected_token() -> str:
-    token = os.environ.get("TITAN_API_TOKEN", "")
-    if not token:
+def _scoped_tokens() -> dict[str, frozenset[str]]:
+    raw = os.environ.get("TITAN_SCOPED_TOKENS", "")
+    if not raw:
+        return {}
+    try:
+        configured = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("TITAN_SCOPED_TOKENS must be valid JSON") from exc
+    if not isinstance(configured, dict):
+        raise RuntimeError("TITAN_SCOPED_TOKENS must be a JSON object")
+    tokens: dict[str, frozenset[str]] = {}
+    for token, scopes in configured.items():
+        if (
+            not isinstance(token, str)
+            or not token
+            or not isinstance(scopes, list)
+            or not all(isinstance(scope, str) for scope in scopes)
+        ):
+            raise RuntimeError("Invalid scoped token configuration")
+        tokens[token] = frozenset(scopes)
+    return tokens
+
+
+def _validate_auth_config() -> None:
+    if not os.environ.get("TITAN_API_TOKEN") and not _scoped_tokens():
         raise RuntimeError(
-            "TITAN_API_TOKEN must be set before starting the gateway."
+            "TITAN_API_TOKEN or TITAN_SCOPED_TOKENS must be set"
         )
-    return token
+
+
+def _token_equal(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode(), right.encode())
+
+
+def _scopes_for_authorization(
+    authorization: str | None,
+) -> frozenset[str] | None:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.removeprefix("Bearer ")
+    master = os.environ.get("TITAN_API_TOKEN", "")
+    if master and _token_equal(token, master):
+        return ALL_SCOPES
+    for candidate, scopes in _scoped_tokens().items():
+        if _token_equal(token, candidate):
+            return scopes
+    return None
 
 
 def verify_http_token(
     authorization: str | None = Header(default=None),
 ) -> None:
-    expected = f"Bearer {_expected_token()}"
-    if not authorization or not hmac.compare_digest(authorization, expected):
+    if _scopes_for_authorization(authorization) is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing bearer token",
         )
 
 
-def verify_ws_token(token: str | None = Query(default=None)) -> bool:
-    return bool(token) and hmac.compare_digest(token, _expected_token())
+def require_scope(scope: str):
+    def dependency(
+        authorization: str | None = Header(default=None),
+    ) -> None:
+        scopes = _scopes_for_authorization(authorization)
+        if scopes is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing bearer token",
+            )
+        if scope not in scopes:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing required scope: {scope}",
+            )
+
+    return dependency
 
 
 def create_gateway_app(
@@ -83,7 +149,7 @@ def create_gateway_app(
 
     @app.on_event("startup")
     async def _startup() -> None:
-        _expected_token()
+        _validate_auth_config()
         await ledger.connect()
         await telemetry.connect_subscriber("agent.")
         app.state.pump_task = asyncio.create_task(broadcast_telemetry())
@@ -100,10 +166,17 @@ def create_gateway_app(
         await ledger.close()
         await telemetry.close()
 
-    @app.post("/tasks", dependencies=[Depends(verify_http_token)])
+    @app.post(
+        "/tasks", dependencies=[Depends(require_scope("tasks:submit"))]
+    )
     async def submit_task(request: TaskRequest) -> dict[str, str]:
+        metadata = (
+            {"allowed_tools": request.allowed_tools}
+            if request.allowed_tools is not None
+            else {}
+        )
         envelope = TaskSpec(
-            goal=request.goal, sender=request.sender
+            goal=request.goal, sender=request.sender, metadata=metadata
         ).to_envelope()
         entry_id = await ledger.publish(dispatch_stream, envelope)
         return {
@@ -111,7 +184,10 @@ def create_gateway_app(
             "stream_entry_id": entry_id,
         }
 
-    @app.get("/tasks/{correlation_id}", dependencies=[Depends(verify_http_token)])
+    @app.get(
+        "/tasks/{correlation_id}",
+        dependencies=[Depends(require_scope("tasks:read"))],
+    )
     async def get_task_status(correlation_id: str) -> dict[str, object]:
         state = await ledger.client.hgetall(
             f"titan:task_state:{correlation_id}"
@@ -123,7 +199,7 @@ def create_gateway_app(
             )
         return {"correlation_id": correlation_id, "state": state}
 
-    @app.get("/dlq", dependencies=[Depends(verify_http_token)])
+    @app.get("/dlq", dependencies=[Depends(require_scope("dlq:read"))])
     async def list_dlq(
         count: int = Query(default=25, ge=1, le=200),
     ) -> dict[str, object]:
@@ -134,7 +210,10 @@ def create_gateway_app(
         ]
         return {"count": len(items), "items": items}
 
-    @app.post("/dlq/replay/{entry_id}", dependencies=[Depends(verify_http_token)])
+    @app.post(
+        "/dlq/replay/{entry_id}",
+        dependencies=[Depends(require_scope("dlq:replay"))],
+    )
     async def replay_dlq_entry(entry_id: str) -> dict[str, str]:
         matches = await ledger.client.xrange(
             "titan:dlq", min=entry_id, max=entry_id, count=1
@@ -184,17 +263,11 @@ def create_gateway_app(
         }
 
     @app.websocket("/ws/telemetry")
-    async def ws_telemetry(
-        websocket: WebSocket, token: str | None = Query(default=None)
-    ) -> None:
-        authorization = websocket.headers.get("authorization")
-        if authorization is not None:
-            authenticated = hmac.compare_digest(
-                authorization, f"Bearer {_expected_token()}"
-            )
-        else:
-            authenticated = verify_ws_token(token)
-        if not authenticated:
+    async def ws_telemetry(websocket: WebSocket) -> None:
+        scopes = _scopes_for_authorization(
+            websocket.headers.get("authorization")
+        )
+        if scopes is None or "telemetry:read" not in scopes:
             await websocket.close(code=1008)
             return
         await websocket.accept()

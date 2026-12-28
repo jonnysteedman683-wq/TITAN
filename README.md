@@ -79,6 +79,10 @@ titan replay <entry_id>
 
 The CLI defaults to `http://127.0.0.1:8080`; override it with `--url` or `TITAN_GATEWAY_URL`. Telemetry watching uses the Bearer authorization header rather than placing the token in the WebSocket URL.
 
+`TITAN_API_TOKEN` remains a master token with all scopes. For scoped access, set `TITAN_SCOPED_TOKENS` to a JSON object mapping tokens to scope lists. Available scopes are `tasks:submit`, `tasks:read`, `telemetry:read`, `dlq:read`, and `dlq:replay`; insufficient scopes receive `403`, and WebSocket query tokens are rejected.
+
+Task submission accepts an `allowed_tools` list to restrict tools for that task. Tools registered with `requires_approval` also require their name in trusted task metadata's `approved_tools` list; external task submission cannot grant that approval.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs the full pytest suite on pushes to `main` and pull requests against a Redis 7.4 service container. The integration fixture continues to require and flush only DB 15.
@@ -167,4 +171,6 @@ Workers persist history and tool intent in `titan:checkpoint:<correlation_id>`. 
 
 Workers must be idempotent because recovery provides at-least-once delivery. Set `min_idle_ms` above the worst-case worker step timeout, and use `correlation_id` as an idempotency key for irreversible side effects.
 
-The default Python tool uses an isolated interpreter and rejects common forbidden imports, dangerous calls, and dunder access. The AST gate is a first line of defense, not a complete security boundary. For untrusted third-party code or autonomous self-modification, replace `run_safe_python` with an ephemeral rootless container using no network, a read-only filesystem, and strict CPU and memory limits.
+The default Python tool validates its argument schema, rejects common forbidden imports, dangerous calls, and dunder access, and applies interpreter resource limits with a scrubbed environment. The AST gate is a first line of defense, not a complete security boundary.
+
+Set `TITAN_PYTHON_SANDBOX=docker` to use the container backend. It runs with no network, a read-only filesystem, dropped capabilities, `no-new-privileges`, an unprivileged user, and CPU, memory, and PID limits. Use a dedicated sandbox runner for untrusted third-party code; subprocess mode is intended for local smoke tests.

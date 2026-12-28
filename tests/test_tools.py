@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from titan.tools import ToolRegistry, build_default_registry
+from titan.tools import ToolRegistry, _docker_command, build_default_registry
 
 
 @pytest.mark.asyncio
@@ -54,3 +54,73 @@ async def test_run_safe_python_rejects_forbidden_code() -> None:
 
     assert result["ok"] is False
     assert "Forbidden import: os" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_tool_arguments_are_validated_against_json_schema() -> None:
+    registry = ToolRegistry()
+
+    @registry.register(
+        "echo",
+        "Echo an integer",
+        parameters={
+            "type": "object",
+            "properties": {"value": {"type": "integer"}},
+            "required": ["value"],
+            "additionalProperties": False,
+        },
+    )
+    async def echo(value: int) -> int:
+        return value
+
+    valid = await registry.execute("echo", {"value": 2})
+    invalid_type = await registry.execute("echo", {"value": "2"})
+    unknown_property = await registry.execute(
+        "echo", {"value": 2, "extra": True}
+    )
+
+    assert valid == {"ok": True, "result": 2}
+    assert invalid_type["error_type"] == "invalid_arguments"
+    assert invalid_type["fatal"] is True
+    assert unknown_property["error_type"] == "invalid_arguments"
+
+
+@pytest.mark.asyncio
+async def test_tool_permissions_and_approval_are_enforced() -> None:
+    registry = ToolRegistry()
+
+    @registry.register("danger", "Dangerous operation", requires_approval=True)
+    async def danger() -> str:
+        return "done"
+
+    denied = await registry.execute(
+        "danger", {}, allowed_tools=frozenset()
+    )
+    approval_required = await registry.execute(
+        "danger", {}, allowed_tools=frozenset({"danger"})
+    )
+    approved = await registry.execute(
+        "danger",
+        {},
+        allowed_tools=frozenset({"danger"}),
+        approved_tools=frozenset({"danger"}),
+    )
+
+    assert denied["error_type"] == "permission_denied"
+    assert approval_required["error_type"] == "approval_required"
+    assert approved == {"ok": True, "result": "done"}
+
+
+def test_docker_sandbox_disables_network_and_privileges() -> None:
+    command = _docker_command("print(1)")
+
+    assert command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command
+    assert command[command.index("--cap-drop") + 1] == "ALL"
+    assert command[command.index("--security-opt") + 1] == "no-new-privileges"
+    assert command[command.index("--user") + 1] == "10001:10001"
+    assert "--memory" in command
+    assert "--cpus" in command
+    assert "--pids-limit" in command
+    assert "PYTHONDONTWRITEBYTECODE=1" in command
+    assert "PYTHONNOUSERSITE=1" in command

@@ -52,7 +52,7 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
 
 def _format_transcript(
-    history: list[dict[str, Any]], tools: list[dict[str, str]]
+    history: list[dict[str, Any]], tools: list[dict[str, Any]]
 ) -> str:
     tools_text = json.dumps(tools, indent=2) if tools else "[]"
     history_text = json.dumps(history, indent=2, default=str)
@@ -87,7 +87,7 @@ class GeminiLLMProvider:
         self,
         system_prompt: str,
         history: list[dict[str, Any]],
-        tools: list[dict[str, str]],
+        tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         url = f"{self.base_url}/models/{self.model}:generateContent"
         payload = {
@@ -145,7 +145,7 @@ class OpenAICompatLLMProvider:
         self,
         system_prompt: str,
         history: list[dict[str, Any]],
-        tools: list[dict[str, str]],
+        tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         payload: dict[str, Any] = {
@@ -184,7 +184,7 @@ class FallbackLLMProvider:
         self,
         system_prompt: str,
         history: list[dict[str, Any]],
-        tools: list[dict[str, str]],
+        tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
         try:
             return await self.primary.decide(system_prompt, history, tools)

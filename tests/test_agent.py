@@ -307,3 +307,45 @@ async def test_interrupted_tool_is_not_reexecuted() -> None:
     assert outcome.payload["error_type"] == "interrupted_tool"
     assert outcome.payload["retryable"] is False
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_agent_enforces_task_tool_allowlist() -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="orchestrator-test",
+        payload={
+            "goal": "double four",
+            "metadata": {"allowed_tools": []},
+        },
+        correlation_id="correlation-permission",
+        event_id="assigned-permission",
+    )
+    calls = []
+    tools = ToolRegistry()
+
+    @tools.register("double", "Double an integer")
+    async def double(value: int) -> int:
+        calls.append(value)
+        return value * 2
+
+    agent = make_agent(
+        FakeLedger(),
+        FakeLLM(
+            [
+                {
+                    "action": "tool",
+                    "name": "double",
+                    "args": {"value": 4},
+                }
+            ]
+        ),
+        tools,
+    )
+
+    outcome = await agent.handle_task(envelope)
+
+    assert outcome.event_type == EventType.TASK_FAILED
+    assert outcome.payload["error_type"] == "permission_denied"
+    assert outcome.payload["retryable"] is False
+    assert calls == []

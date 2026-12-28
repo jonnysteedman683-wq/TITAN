@@ -615,7 +615,8 @@ def test_gateway_websocket_auth(
             assert error.value.code == 1008
 
             with client.websocket_connect(
-                f"/ws/telemetry?token={TEST_API_TOKEN}"
+                "/ws/telemetry",
+                headers={"Authorization": f"Bearer {TEST_API_TOKEN}"},
             ) as websocket:
                 websocket.send_text("ping")
                 assert websocket.receive_text() == "pong"
