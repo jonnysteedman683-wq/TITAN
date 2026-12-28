@@ -1,8 +1,11 @@
 import json
 
+import pytest
+
 from titan.envelopes import (
     EventEnvelope,
     EventType,
+    SchemaVersionError,
     TaskSpec,
     derive_event_id,
     derive_result_event_id,
@@ -81,3 +84,37 @@ def test_result_identity_is_stable_across_delivery_and_attempt_aware() -> None:
 
     envelope.payload["attempt"] = 1
     assert derive_result_event_id(envelope) != first
+
+
+def make_event_fields() -> dict[str, str]:
+    return EventEnvelope(
+        event_type=EventType.TASK_SUBMITTED,
+        sender="test",
+        payload={"goal": "schema test"},
+    ).to_redis_fields()
+
+
+def test_legacy_and_missing_schema_versions_migrate_to_current() -> None:
+    legacy = make_event_fields()
+    legacy["schema_version"] = "0.9"
+    missing = make_event_fields()
+    missing.pop("schema_version")
+
+    assert EventEnvelope.from_redis_fields(legacy).schema_version == "1.0"
+    assert EventEnvelope.from_redis_fields(missing).schema_version == "1.0"
+
+
+def test_unsupported_schema_version_is_rejected() -> None:
+    fields = make_event_fields()
+    fields["schema_version"] = "2.0"
+
+    with pytest.raises(SchemaVersionError, match="Unsupported schema version"):
+        EventEnvelope.from_redis_fields(fields)
+
+
+def test_event_payload_must_be_an_object() -> None:
+    fields = make_event_fields()
+    fields["payload"] = "[]"
+
+    with pytest.raises(ValueError, match="JSON object"):
+        EventEnvelope.from_redis_fields(fields)
