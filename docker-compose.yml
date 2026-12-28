@@ -1,0 +1,141 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}"]
+    environment:
+      REDISCLI_AUTH: "${REDIS_PASSWORD}"
+    volumes:
+      - titan_redis_data:/data
+    networks:
+      - titan_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    command: ["python", "run_gateway.py"]
+    env_file: .env
+    environment:
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      TITAN_INCOMING_STREAM: "titan:tasks:incoming"
+      TITAN_API_TOKEN: "${TITAN_API_TOKEN}"
+      PORT: "8080"
+      GATEWAY_BIND: "0.0.0.0"
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - titan_internal
+      - titan_edge
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  supervisor:
+    build: .
+    command: ["python", "run_supervisor.py"]
+    env_file: .env
+    environment:
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+    networks:
+      - titan_internal
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  worker-code:
+    build: .
+    command: ["python", "run_worker.py"]
+    env_file: .env
+    environment:
+      TITAN_WORKER_ROLE: "code"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SOUL_PATH: "/app/SOUL.md"
+    networks:
+      - titan_internal
+      - titan_edge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  worker-research:
+    build: .
+    command: ["python", "run_worker.py"]
+    env_file: .env
+    environment:
+      TITAN_WORKER_ROLE: "research"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SOUL_PATH: "/app/SOUL.md"
+    networks:
+      - titan_internal
+      - titan_edge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  worker-ops:
+    build: .
+    command: ["python", "run_worker.py"]
+    env_file: .env
+    environment:
+      TITAN_WORKER_ROLE: "ops"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SOUL_PATH: "/app/SOUL.md"
+    networks:
+      - titan_internal
+      - titan_edge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+  worker-general:
+    build: .
+    command: ["python", "run_worker.py"]
+    env_file: .env
+    environment:
+      TITAN_WORKER_ROLE: "general"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SOUL_PATH: "/app/SOUL.md"
+    networks:
+      - titan_internal
+      - titan_edge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    restart: unless-stopped
+
+networks:
+  titan_internal:
+    internal: true
+  titan_edge:
+
+volumes:
+  titan_redis_data:

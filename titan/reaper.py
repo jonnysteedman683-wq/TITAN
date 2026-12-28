@@ -7,7 +7,7 @@ import random
 import time
 from dataclasses import dataclass
 
-from .bus import RedisStreamLedger, ZmqTelemetryBus
+from .bus import RedisStreamLedger, RedisTelemetryBus
 from .envelopes import EventEnvelope, EventType
 from .orchestrator import TitanOrchestrator
 
@@ -45,7 +45,7 @@ class DeadLetterReaper:
     def __init__(
         self,
         ledger: RedisStreamLedger,
-        telemetry: ZmqTelemetryBus,
+        telemetry: RedisTelemetryBus,
         orchestrator: TitanOrchestrator,
         watched_streams: list[WatchedStream],
         reaper_id: str = "reaper-1",
