@@ -10,6 +10,7 @@ from .agent import TitanAgent
 from .bus import RedisStreamLedger, RedisTelemetryBus
 from .gateway import create_gateway_app
 from .governance import Constitution
+from .observability import configure_logging
 from .tools import build_default_registry
 
 
@@ -69,6 +70,7 @@ async def run_cluster(
 
 
 def main() -> None:
+    configure_logging()
     parser = argparse.ArgumentParser(description="Run a local TITAN cluster")
     parser.add_argument("--redis-url", default="redis://127.0.0.1:6379/0")
     parser.add_argument("--workers", type=int, default=2)

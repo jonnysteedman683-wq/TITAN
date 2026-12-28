@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from .observability import instrument_llm
+
 logger = logging.getLogger("titan.llm")
 
 DECISION_INSTRUCTION = """You are an autonomous worker inside the TITAN multi-agent framework. Respond with EXACTLY ONE JSON object matching one of these two schemas (no prose outside JSON):
@@ -83,6 +85,7 @@ class GeminiLLMProvider:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @instrument_llm
     async def decide(
         self,
         system_prompt: str,
@@ -141,6 +144,7 @@ class OpenAICompatLLMProvider:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @instrument_llm
     async def decide(
         self,
         system_prompt: str,
@@ -180,6 +184,7 @@ class FallbackLLMProvider:
             if hasattr(provider, "aclose"):
                 await provider.aclose()
 
+    @instrument_llm
     async def decide(
         self,
         system_prompt: str,

@@ -18,6 +18,7 @@ from .envelopes import (
     event_attempt,
     event_run_id,
 )
+from .observability import increment, log_event
 from .retry import RetryPolicy, RetryScheduler
 
 logger = logging.getLogger("titan.orchestrator")
@@ -330,6 +331,10 @@ class TitanOrchestrator:
                 await self.ledger.ack(
                     self.incoming_stream, group, entry_id
                 )
+                increment(
+                    "titan.tasks.assigned",
+                    attributes={"route": route_name},
+                )
             except Exception:
                 logger.exception(
                     "Failed to route incoming task %s; leaving entry pending",
@@ -345,11 +350,12 @@ class TitanOrchestrator:
                     "Failed to emit routing telemetry for %s",
                     envelope.correlation_id,
                 )
-            logger.info(
-                "Routed task %s -> %s (%s)",
+            log_event(
+                logger,
+                "Task routed",
                 envelope.correlation_id,
-                route_name,
-                target_stream,
+                route=route_name,
+                target_stream=target_stream,
             )
 
     async def _results_loop(self) -> None:
@@ -390,6 +396,10 @@ class TitanOrchestrator:
                             ),
                         )
                 await self.ledger.ack(self.results_stream, group, entry_id)
+                increment(
+                    "titan.results.processed",
+                    attributes={"event_type": envelope.event_type.value},
+                )
             except Exception:
                 logger.exception(
                     "Failed processing result for %s; leaving entry pending",

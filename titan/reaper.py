@@ -15,6 +15,7 @@ from .envelopes import (
     event_attempt,
     event_run_id,
 )
+from .observability import increment
 from .orchestrator import TitanOrchestrator
 from .retry import RetryPolicy, RetryScheduler
 
@@ -116,6 +117,10 @@ class DeadLetterReaper:
             await self.ledger.ack(
                 target.stream, target.consumer_group, entry_id
             )
+            increment(
+                "titan.retries.scheduled",
+                attributes={"attempt": str(next_attempt)},
+            )
             retry_event = EventEnvelope(
                 event_type=EventType.TASK_RETRY_SCHEDULED,
                 sender=self.reaper_id,
@@ -179,6 +184,7 @@ class DeadLetterReaper:
         await self.ledger.ack(
             target.stream, target.consumer_group, entry_id
         )
+        increment("titan.dlq.entries")
 
     async def reap_stream_once(self, target: WatchedStream) -> int:
         await self.ledger.ensure_group(target.stream, target.consumer_group)
@@ -250,6 +256,10 @@ class DeadLetterReaper:
                     attempt=str(attempt),
                 )
                 await self.retry_scheduler.remove(raw)
+                increment(
+                    "titan.retries.requeued",
+                    attributes={"attempt": str(attempt)},
+                )
                 dispatched += 1
             except Exception:
                 logger.exception("Failed dispatching due retry item")
