@@ -5,7 +5,7 @@ import pytest
 from titan.envelopes import EventEnvelope, EventType
 from titan.gateway import create_gateway_app
 
-AUTH = {"Authorization": "Bearer test-token"}
+AUTH = {"Authorization": "Bearer test-token-32bytes-secur3"}
 
 
 class FakeAdminClient:
@@ -92,7 +92,7 @@ class FakeAdminTelemetry:
 
 
 def make_client(monkeypatch) -> tuple[TestClient, FakeAdminLedger]:
-    monkeypatch.setenv("TITAN_API_TOKEN", "test-token")
+    monkeypatch.setenv("TITAN_API_TOKEN", "test-token-32bytes-secur3")
     ledger = FakeAdminLedger()
     app = create_gateway_app(ledger, FakeAdminTelemetry())
     return TestClient(app), ledger
@@ -210,7 +210,7 @@ def test_health_readiness_and_metrics_endpoints(monkeypatch) -> None:
     client, _ledger = make_client(monkeypatch)
 
     with client:
-        health = client.get("/health")
+        health = client.get("/health", headers=AUTH)
         unauthorized = client.get("/metrics")
         ready = client.get("/ready", headers=AUTH)
         metrics = client.get("/metrics", headers=AUTH)

@@ -53,7 +53,7 @@ async def test_run_safe_python_rejects_forbidden_code() -> None:
     )
 
     assert result["ok"] is False
-    assert "Forbidden import: os" in result["error"]
+    assert "Import not allowed: os" in result["error"]
 
 
 @pytest.mark.asyncio
