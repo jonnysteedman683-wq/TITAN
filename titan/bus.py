@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from typing import AsyncIterator
 
 import redis.asyncio as aioredis
@@ -10,6 +11,33 @@ import redis.asyncio as aioredis
 from .envelopes import EventEnvelope, EventType, derive_event_id
 
 logger = logging.getLogger("titan.bus")
+
+
+def _redis_connection_kwargs(url: str) -> dict:
+    """Build Redis connection kwargs with TLS support.
+
+    Supports rediss:// URLs with optional certificate validation settings:
+    - TITAN_REDIS_SSL_CERT_REQS: "required", "optional", or "none" (default: required)
+    - TITAN_REDIS_SSL_CA_CERT: path to CA certificate
+    """
+    kwargs: dict = {"decode_responses": True}
+    if url.startswith("rediss://"):
+        cert_reqs = os.environ.get(
+            "TITAN_REDIS_SSL_CERT_REQS", "required"
+        ).lower()
+        ssl_cert_reqs_map = {
+            "required": "required",
+            "optional": "optional",
+            "none": "none",
+        }
+        kwargs["ssl_cert_reqs"] = ssl_cert_reqs_map.get(
+            cert_reqs, "required"
+        )
+        ca_cert = os.environ.get("TITAN_REDIS_SSL_CA_CERT")
+        if ca_cert:
+            kwargs["ssl_ca_certs"] = ca_cert
+    return kwargs
+
 
 PUBLISH_ONCE_LUA = """
 local existing = redis.call('HGET', KEYS[1], 'entry_id')
@@ -37,7 +65,8 @@ class RedisStreamLedger:
     async def connect(self) -> None:
         if self._client is not None:
             return
-        client = aioredis.from_url(self._url, decode_responses=True)
+        kwargs = _redis_connection_kwargs(self._url)
+        client = aioredis.from_url(self._url, **kwargs)
         try:
             await client.ping()
         except Exception:
@@ -231,7 +260,8 @@ class RedisTelemetryBus:
 
     async def connect_publisher(self) -> None:
         if self._pub is None:
-            self._pub = aioredis.from_url(self._url, decode_responses=True)
+            kwargs = _redis_connection_kwargs(self._url)
+            self._pub = aioredis.from_url(self._url, **kwargs)
         await self._pub.ping()
 
     async def connect_subscriber(self, topic_prefix: str = "agent.") -> None:
@@ -241,7 +271,8 @@ class RedisTelemetryBus:
         if self._sub is not None:
             await self._sub.aclose()
             self._sub = None
-        self._sub = aioredis.from_url(self._url, decode_responses=True)
+        kwargs = _redis_connection_kwargs(self._url)
+        self._sub = aioredis.from_url(self._url, **kwargs)
         await self._sub.ping()
         self._pubsub = self._sub.pubsub(ignore_subscribe_messages=True)
         await self._pubsub.psubscribe(f"{topic_prefix}*")
