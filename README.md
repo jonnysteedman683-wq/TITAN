@@ -31,6 +31,8 @@ titan/
   checkpoints.py        Durable agent history and tool-intent checkpoints
   retry.py              Shared retry policy and durable retry scheduling
   governance.py         SOUL.md loader and AST safety validator
+  identity.py           Unique consumer identities for scaled processes
+  scaling.py            Consumer-lag-aware worker scaling controller
   llm.py                Gemini, OpenAI-compatible, and fallback providers
   observability.py      OpenTelemetry traces, metrics, and structured logs
   cli.py                Command-line task, telemetry, status, and DLQ client
@@ -125,6 +127,12 @@ python run_supervisor.py
 ```
 
 The router consumes `titan:tasks:incoming`, records state in `titan:task_state:<correlation_id>`, and publishes assignments to capability-specific streams.
+
+Routes support explicit `routing_key` values, capability lists, custom classifiers, and deterministic regex fallback. Assignments and task state include `route_version`; explicit capabilities that match no route fall back to `general`.
+
+`TitanOrchestrator.delegate_task` emits a `task.delegated` event to another capability stream. Delegation creates a child `run_id` and records `parent_run_id`, preventing parent and child result IDs from colliding. Consumer names include a hostname and unique suffix so scaled processes do not share a consumer identity.
+
+`ScalingController` reads Redis consumer-group lag and computes bounded worker counts through a resize callback. Use it with your deployment’s worker resize mechanism; it does not require a separate metrics database.
 
 ## Hardened Docker Compose
 

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import socket
 
 from titan.agent import TitanAgent
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.governance import Constitution
+from titan.identity import unique_consumer_id
 from titan.llm import build_llm_provider
 from titan.observability import configure_logging
 from titan.tools import build_default_registry
@@ -16,9 +16,8 @@ configure_logging()
 
 async def main() -> None:
     role = os.environ.get("TITAN_WORKER_ROLE", "general")
-    hostname = socket.gethostname()
     agent_id = os.environ.get(
-        "TITAN_AGENT_ID", f"worker-{role}-{hostname}"
+        "TITAN_AGENT_ID", unique_consumer_id("worker", role)
     )
     redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
     ledger = RedisStreamLedger(redis_url)

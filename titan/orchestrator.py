@@ -31,6 +31,8 @@ class RouteRule:
     consumer_group: str
     pattern: re.Pattern[str]
     priority: int = 100
+    capabilities: frozenset[str] = frozenset()
+    version: int = 1
 
 
 DEFAULT_ROUTES: tuple[RouteRule, ...] = (
@@ -43,6 +45,19 @@ DEFAULT_ROUTES: tuple[RouteRule, ...] = (
             re.IGNORECASE,
         ),
         priority=10,
+        capabilities=frozenset(
+            {
+                "code",
+                "python",
+                "bug",
+                "refactor",
+                "ast",
+                "script",
+                "api",
+                "sql",
+                "docker",
+            }
+        ),
     ),
     RouteRule(
         name="research",
@@ -53,6 +68,17 @@ DEFAULT_ROUTES: tuple[RouteRule, ...] = (
             re.IGNORECASE,
         ),
         priority=20,
+        capabilities=frozenset(
+            {
+                "search",
+                "research",
+                "compare",
+                "analyze",
+                "summarise",
+                "summarize",
+                "report",
+            }
+        ),
     ),
     RouteRule(
         name="ops",
@@ -63,6 +89,18 @@ DEFAULT_ROUTES: tuple[RouteRule, ...] = (
             re.IGNORECASE,
         ),
         priority=30,
+        capabilities=frozenset(
+            {
+                "inventory",
+                "order",
+                "shipping",
+                "webhook",
+                "store",
+                "arked",
+                "deploy",
+                "sync",
+            }
+        ),
     ),
 )
 
@@ -118,11 +156,50 @@ class TitanOrchestrator:
         if self.telemetry is not None:
             await self.telemetry.emit(topic, envelope)
 
+    def _requested_capabilities(
+        self, envelope: EventEnvelope
+    ) -> frozenset[str] | None:
+        metadata = envelope.payload.get("metadata", {})
+        raw = envelope.payload.get("capabilities")
+        if raw is None and isinstance(metadata, dict):
+            raw = metadata.get("capabilities")
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list) or not all(
+            isinstance(item, str) for item in raw
+        ):
+            return frozenset()
+        return frozenset(item.lower() for item in raw)
+
+    def get_route_version(self, route_name: str) -> int:
+        rule = self.route_by_name.get(route_name)
+        return rule.version if rule is not None else 1
+
     def resolve_route(self, envelope: EventEnvelope) -> tuple[str, str, str]:
         explicit = envelope.payload.get("routing_key")
         if isinstance(explicit, str) and explicit in self.route_by_name:
             rule = self.route_by_name[explicit]
             return rule.name, rule.stream, rule.consumer_group
+        requested = self._requested_capabilities(envelope)
+        if requested is not None:
+            matches = [
+                rule
+                for rule in self.routes
+                if rule.capabilities & requested
+            ]
+            if matches:
+                rule = min(
+                    matches,
+                    key=lambda candidate: (
+                        -len(candidate.capabilities & requested),
+                        candidate.priority,
+                        candidate.name,
+                    ),
+                )
+                return rule.name, rule.stream, rule.consumer_group
+            return "general", self.default_stream, self.default_group
         if self.custom_classifier is not None:
             predicted = self.custom_classifier(envelope)
             if predicted and predicted in self.route_by_name:
@@ -296,6 +373,59 @@ class TitanOrchestrator:
                 original.correlation_id,
             )
 
+    async def delegate_task(
+        self,
+        envelope: EventEnvelope,
+        target_route: str,
+        reason: str | None = None,
+    ) -> EventEnvelope:
+        rule = self.route_by_name.get(target_route)
+        if rule is None:
+            raise ValueError(f"Unknown route: {target_route}")
+        parent_run_id = event_run_id(envelope)
+        child_run_id = derive_event_id(
+            parent_run_id, f"delegated:{target_route}"
+        )
+        payload = {
+            **envelope.payload,
+            "run_id": child_run_id,
+            "parent_run_id": parent_run_id,
+            "route": target_route,
+            "route_version": rule.version,
+            "target_stream": rule.stream,
+        }
+        payload.pop("attempt", None)
+        if reason is not None:
+            payload["delegation_reason"] = reason
+        delegated = EventEnvelope(
+            event_type=EventType.TASK_DELEGATED,
+            sender=self.orchestrator_id,
+            correlation_id=envelope.correlation_id,
+            event_id=derive_event_id(child_run_id, "delivery:0"),
+            payload=payload,
+        )
+        await self.ledger.ensure_group(rule.stream, rule.consumer_group)
+        await self.ledger.publish_once(rule.stream, delegated)
+        await self.set_task_state(
+            envelope.correlation_id,
+            status="delegated",
+            route=target_route,
+            route_version=str(rule.version),
+            target_stream=rule.stream,
+            parent_run_id=parent_run_id,
+            delegation_reason=str(reason or ""),
+        )
+        try:
+            await self._emit_telemetry(
+                f"agent.telemetry.{self.orchestrator_id}", delegated
+            )
+        except Exception:
+            logger.exception(
+                "Failed to emit delegation telemetry for %s",
+                envelope.correlation_id,
+            )
+        return delegated
+
     async def _route_loop(self) -> None:
         group = "titan-orchestrators"
         async for entry_id, envelope in self.ledger.consume(
@@ -316,6 +446,7 @@ class TitanOrchestrator:
                         **envelope.payload,
                         "run_id": run_id,
                         "route": route_name,
+                        "route_version": self.get_route_version(route_name),
                         "target_stream": target_stream,
                     },
                 )
@@ -324,6 +455,7 @@ class TitanOrchestrator:
                     envelope.correlation_id,
                     status="assigned",
                     route=route_name,
+                    route_version=str(self.get_route_version(route_name)),
                     target_stream=target_stream,
                     goal=str(envelope.payload.get("goal", "")),
                     created_at=str(time.time()),

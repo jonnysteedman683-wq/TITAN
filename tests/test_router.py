@@ -1,7 +1,8 @@
 import json
+import re
 
 from titan.envelopes import EventEnvelope, EventType
-from titan.orchestrator import TitanOrchestrator
+from titan.orchestrator import RouteRule, TitanOrchestrator
 from titan.retry import RetryPolicy
 
 
@@ -122,9 +123,11 @@ async def test_route_loop_publishes_assignment_and_tracks_state() -> None:
     assert stream == "titan:tasks:code"
     assert assigned.event_type == EventType.TASK_ASSIGNED
     assert assigned.payload["route"] == "code"
+    assert assigned.payload["route_version"] == 1
     state = await orchestrator.get_task_state(incoming.correlation_id)
     assert state["status"] == "assigned"
     assert state["route"] == "code"
+    assert state["route_version"] == "1"
     assert ledger.acknowledged == [
         ("titan:tasks:incoming", "titan-orchestrators", "1-0")
     ]
@@ -299,3 +302,54 @@ async def test_results_loop_dead_letters_when_retry_limit_is_exhausted() -> None
     state = await orchestrator.get_task_state(original.correlation_id)
     assert state["status"] == "escalated"
     assert ledger.client.zsets == {}
+
+
+def test_capability_routing_and_version_selection() -> None:
+    rule = RouteRule(
+        name="code-v2",
+        stream="titan:tasks:code-v2",
+        consumer_group="titan-workers-code-v2",
+        pattern=re.compile("never-match"),
+        capabilities=frozenset({"python", "api"}),
+        version=2,
+    )
+    orchestrator = TitanOrchestrator(FakeLedger(), routes=(rule,))
+    envelope = make_envelope()
+    envelope.payload["capabilities"] = ["python"]
+
+    assert orchestrator.resolve_route(envelope) == (
+        "code-v2",
+        "titan:tasks:code-v2",
+        "titan-workers-code-v2",
+    )
+    assert orchestrator.get_route_version("code-v2") == 2
+
+    envelope.payload["capabilities"] = ["unknown"]
+    assert orchestrator.resolve_route(envelope) == (
+        "general",
+        "titan:tasks:general",
+        "titan-workers-general",
+    )
+
+
+async def test_delegate_task_creates_child_run_and_deduplicates() -> None:
+    ledger = FakeLedger()
+    orchestrator = TitanOrchestrator(ledger)
+    parent = make_envelope()
+    parent.payload["run_id"] = "run-parent"
+
+    first = await orchestrator.delegate_task(
+        parent, "code", reason="needs a specialist"
+    )
+    second = await orchestrator.delegate_task(parent, "code")
+
+    assert first.event_type == EventType.TASK_DELEGATED
+    assert first.payload["parent_run_id"] == "run-parent"
+    assert first.payload["run_id"] != "run-parent"
+    assert first.payload["delegation_reason"] == "needs a specialist"
+    assert "attempt" not in first.payload
+    assert second.event_id == first.event_id
+    assert len(ledger.published) == 1
+    state = await orchestrator.get_task_state(parent.correlation_id)
+    assert state["status"] == "delegated"
+    assert state["parent_run_id"] == "run-parent"

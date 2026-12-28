@@ -4,6 +4,7 @@ import asyncio
 import os
 
 from titan.bus import RedisStreamLedger, RedisTelemetryBus
+from titan.identity import unique_consumer_id
 from titan.orchestrator import DEFAULT_ROUTES, TitanOrchestrator
 from titan.reaper import DeadLetterReaper, ReaperPolicy, WatchedStream
 from titan.observability import configure_logging
@@ -28,6 +29,7 @@ async def main() -> None:
     orchestrator = TitanOrchestrator(
         ledger=ledger,
         telemetry=telemetry,
+        orchestrator_id=unique_consumer_id("orchestrator"),
         retry_policy=policy,
         retry_scheduler=scheduler,
     )
@@ -45,6 +47,7 @@ async def main() -> None:
         telemetry=telemetry,
         orchestrator=orchestrator,
         watched_streams=watched,
+        reaper_id=unique_consumer_id("reaper"),
         policy=policy,
         retry_scheduler=scheduler,
     )
