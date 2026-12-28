@@ -49,6 +49,17 @@ pip install -e '.[test]'
 pytest
 ```
 
+## Redis integration tests
+
+Install the development extras and point `TEST_REDIS_URL` at an isolated Redis database 15:
+
+```bash
+pip install -e '.[dev]'
+TEST_REDIS_URL='redis://127.0.0.1:6379/15' pytest -v tests/test_titan_integration.py
+```
+
+The fixture refuses any URL that does not identify DB 15 and flushes only that database between tests. Use a disposable Redis instance when running the suite.
+
 ## Run a local cluster
 
 Start Redis, set a local gateway token, and run:
