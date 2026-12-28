@@ -159,6 +159,8 @@ Replay resets `titan:retries:<correlation_id>`, republishes the original envelop
 
 All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `DeadLetterReaper` uses `XAUTOCLAIM` to recover stalled entries, stores explicit attempt counts, schedules exponential backoff with jitter in `titan:retry_schedule`, and atomically pops due retries with Lua. Exhausted retries are preserved in `titan:dlq` and escalated through `titan:escalations`.
 
+Consumers acknowledge entries only after durable result or state publishing. Assignment, result, and escalation events use deterministic derived IDs with atomic publish-once deduplication; malformed entries are preserved in the DLQ, and DLQ replay assigns a fresh event ID. Stream-event deduplication does not make external tool side effects exactly-once.
+
 Workers must be idempotent because recovery provides at-least-once delivery. Set `min_idle_ms` above the worst-case worker step timeout, and use `correlation_id` as an idempotency key for irreversible side effects.
 
 The default Python tool uses an isolated interpreter and rejects common forbidden imports, dangerous calls, and dunder access. The AST gate is a first line of defense, not a complete security boundary. For untrusted third-party code or autonomous self-modification, replace `run_safe_python` with an ephemeral rootless container using no network, a read-only filesystem, and strict CPU and memory limits.

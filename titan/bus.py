@@ -1,14 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from typing import AsyncIterator
 
 import redis.asyncio as aioredis
 
-from .envelopes import EventEnvelope
+from .envelopes import EventEnvelope, EventType, derive_event_id
 
 logger = logging.getLogger("titan.bus")
+
+PUBLISH_ONCE_LUA = """
+local existing = redis.call('HGET', KEYS[1], 'entry_id')
+if existing then
+    return existing
+end
+local fields = {}
+for index = 3, #ARGV do
+    fields[#fields + 1] = ARGV[index]
+end
+local entry_id = redis.call(
+    'XADD', KEYS[2], 'MAXLEN', '~', ARGV[1], '*', unpack(fields)
+)
+redis.call('HSET', KEYS[1], 'entry_id', entry_id)
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return entry_id
+"""
 
 
 class RedisStreamLedger:
@@ -55,6 +73,62 @@ class RedisStreamLedger:
             approximate=True,
         )
 
+    @staticmethod
+    def _dedup_key(stream: str, event_id: str) -> str:
+        digest = hashlib.sha256(
+            f"{stream}\0{event_id}".encode("utf-8")
+        ).hexdigest()
+        return f"titan:dedup:{digest}"
+
+    async def publish_once(
+        self,
+        stream: str,
+        envelope: EventEnvelope,
+        maxlen: int = 50_000,
+        ttl_s: int = 86_400 * 7,
+    ) -> str:
+        fields = envelope.to_redis_fields()
+        args: list[str | int] = [maxlen, ttl_s]
+        for key, value in fields.items():
+            args.extend((key, value))
+        return str(
+            await self.client.eval(
+                PUBLISH_ONCE_LUA,
+                2,
+                self._dedup_key(stream, envelope.event_id),
+                stream,
+                *args,
+            )
+        )
+
+    async def published_entry_id(
+        self, stream: str, event_id: str
+    ) -> str | None:
+        return await self.client.hget(
+            self._dedup_key(stream, event_id), "entry_id"
+        )
+
+    async def dead_letter_raw(
+        self,
+        stream: str,
+        entry_id: str,
+        fields: dict[str, str],
+        error: Exception,
+    ) -> None:
+        envelope = EventEnvelope(
+            event_type=EventType.TASK_DEAD_LETTERED,
+            sender="redis-ledger",
+            correlation_id=str(fields.get("correlation_id", "")),
+            event_id=derive_event_id(f"{stream}:{entry_id}", "poison"),
+            payload={
+                "source_stream": stream,
+                "entry_id": entry_id,
+                "error": str(error),
+                "raw": fields,
+            },
+        )
+        await self.publish_once("titan:dlq", envelope)
+
     async def consume(
         self,
         stream: str,
@@ -62,9 +136,16 @@ class RedisStreamLedger:
         consumer: str,
         block_ms: int = 2000,
         count: int = 10,
+        min_idle_ms: int | None = 30_000,
     ) -> AsyncIterator[tuple[str, EventEnvelope]]:
         await self.ensure_group(stream, group)
         while True:
+            if min_idle_ms is not None:
+                claimed = await self.claim_stale(
+                    stream, group, consumer, min_idle_ms, count
+                )
+                for entry_id, envelope in claimed:
+                    yield entry_id, envelope
             response = await self.client.xreadgroup(
                 groupname=group,
                 consumername=consumer,
@@ -79,10 +160,21 @@ class RedisStreamLedger:
                 for entry_id, fields in entries:
                     try:
                         envelope = EventEnvelope.from_redis_fields(fields)
-                    except Exception:
+                    except Exception as exc:
                         logger.exception(
                             "Failed to decode entry %s on %s", entry_id, stream
                         )
+                        try:
+                            await self.dead_letter_raw(
+                                stream, entry_id, fields, exc
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to dead-letter entry %s on %s",
+                                entry_id,
+                                stream,
+                            )
+                            continue
                         await self.ack(stream, group, entry_id)
                         continue
                     yield entry_id, envelope
@@ -111,10 +203,19 @@ class RedisStreamLedger:
         for entry_id, fields in entries:
             try:
                 envelope = EventEnvelope.from_redis_fields(fields)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "Failed to decode claimed entry %s on %s", entry_id, stream
                 )
+                try:
+                    await self.dead_letter_raw(stream, entry_id, fields, exc)
+                except Exception:
+                    logger.exception(
+                        "Failed to dead-letter claimed entry %s on %s",
+                        entry_id,
+                        stream,
+                    )
+                    continue
                 await self.ack(stream, group, entry_id)
                 continue
             claimed.append((entry_id, envelope))

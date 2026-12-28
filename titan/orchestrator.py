@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import EventEnvelope, EventType, TaskSpec
+from .envelopes import EventEnvelope, EventType, TaskSpec, derive_event_id
 
 logger = logging.getLogger("titan.orchestrator")
 
@@ -140,11 +140,17 @@ class TitanOrchestrator:
         source_stream: str,
         attempts: int,
         original_payload: dict[str, object],
+        event_id: str | None = None,
     ) -> None:
         escalation = EventEnvelope(
             event_type=EventType.TASK_ESCALATED,
             sender=self.orchestrator_id,
             correlation_id=correlation_id,
+            event_id=event_id
+            or derive_event_id(
+                correlation_id,
+                f"escalation:{source_stream}:{attempts}:{reason}",
+            ),
             payload={
                 "reason": reason,
                 "source_stream": source_stream,
@@ -152,16 +158,21 @@ class TitanOrchestrator:
                 "original_payload": original_payload,
             },
         )
-        await self.ledger.publish(self.escalations_stream, escalation)
-        await self._emit_telemetry(
-            f"agent.escalation.{correlation_id}", escalation
-        )
+        await self.ledger.publish_once(self.escalations_stream, escalation)
         await self.set_task_state(
             correlation_id,
             status="escalated",
             error=reason,
             attempts=str(attempts),
         )
+        try:
+            await self._emit_telemetry(
+                f"agent.escalation.{correlation_id}", escalation
+            )
+        except Exception:
+            logger.exception(
+                "Failed to emit escalation telemetry for %s", correlation_id
+            )
         logger.warning(
             "Escalated task %s after %d attempts (%s): %s",
             correlation_id,
@@ -184,13 +195,16 @@ class TitanOrchestrator:
                     event_type=EventType.TASK_ASSIGNED,
                     sender=self.orchestrator_id,
                     correlation_id=envelope.correlation_id,
+                    event_id=derive_event_id(
+                        envelope.event_id, f"assigned:{route_name}"
+                    ),
                     payload={
                         **envelope.payload,
                         "route": route_name,
                         "target_stream": target_stream,
                     },
                 )
-                await self.ledger.publish(target_stream, assigned)
+                await self.ledger.publish_once(target_stream, assigned)
                 await self.set_task_state(
                     envelope.correlation_id,
                     status="assigned",
@@ -199,22 +213,30 @@ class TitanOrchestrator:
                     goal=str(envelope.payload.get("goal", "")),
                     created_at=str(time.time()),
                 )
-                await self._emit_telemetry(
-                    f"agent.telemetry.{self.orchestrator_id}", assigned
-                )
-                logger.info(
-                    "Routed task %s -> %s (%s)",
-                    envelope.correlation_id,
-                    route_name,
-                    target_stream,
+                await self.ledger.ack(
+                    self.incoming_stream, group, entry_id
                 )
             except Exception:
                 logger.exception(
-                    "Failed to route incoming task %s",
+                    "Failed to route incoming task %s; leaving entry pending",
                     envelope.correlation_id,
                 )
-            finally:
-                await self.ledger.ack(self.incoming_stream, group, entry_id)
+                continue
+            try:
+                await self._emit_telemetry(
+                    f"agent.telemetry.{self.orchestrator_id}", assigned
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to emit routing telemetry for %s",
+                    envelope.correlation_id,
+                )
+            logger.info(
+                "Routed task %s -> %s (%s)",
+                envelope.correlation_id,
+                route_name,
+                target_stream,
+            )
 
     async def _results_loop(self) -> None:
         group = "titan-result-supervisors"
@@ -228,9 +250,6 @@ class TitanOrchestrator:
                         status="completed",
                         worker=envelope.sender,
                         result=json.dumps(envelope.payload.get("result", "")),
-                    )
-                    await self._emit_telemetry(
-                        f"agent.telemetry.{envelope.sender}", envelope
                     )
                 elif envelope.event_type == EventType.TASK_FAILED:
                     error = str(
@@ -250,14 +269,27 @@ class TitanOrchestrator:
                             source_stream=self.results_stream,
                             attempts=int(envelope.payload.get("attempts", 1)),
                             original_payload=envelope.payload,
+                            event_id=derive_event_id(
+                                envelope.event_id, "escalation"
+                            ),
                         )
+                await self.ledger.ack(self.results_stream, group, entry_id)
             except Exception:
                 logger.exception(
-                    "Failed processing result for %s",
+                    "Failed processing result for %s; leaving entry pending",
                     envelope.correlation_id,
                 )
-            finally:
-                await self.ledger.ack(self.results_stream, group, entry_id)
+                continue
+            if envelope.event_type == EventType.TASK_COMPLETED:
+                try:
+                    await self._emit_telemetry(
+                        f"agent.telemetry.{envelope.sender}", envelope
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to emit result telemetry for %s",
+                        envelope.correlation_id,
+                    )
 
     async def run(self) -> None:
         await asyncio.gather(self._route_loop(), self._results_loop())
@@ -275,20 +307,21 @@ class TitanOrchestrator:
         async for entry_id, envelope in self.ledger.consume(
             self.results_stream, self.result_group, self.consumer_name
         ):
-            try:
-                yield entry_id, envelope
-            finally:
-                await self.ledger.ack(
-                    self.results_stream, self.result_group, entry_id
-                )
+            yield entry_id, envelope
+            await self.ledger.ack(
+                self.results_stream, self.result_group, entry_id
+            )
 
     async def wait_for_result(
         self, correlation_id: str, timeout: float = 30.0
     ) -> EventEnvelope:
         async def wait() -> EventEnvelope:
             async with aclosing(self.results()) as results:
-                async for _entry_id, envelope in results:
+                async for entry_id, envelope in results:
                     if envelope.correlation_id == correlation_id:
+                        await self.ledger.ack(
+                            self.results_stream, self.result_group, entry_id
+                        )
                         return envelope
             raise RuntimeError("Result stream ended")
 

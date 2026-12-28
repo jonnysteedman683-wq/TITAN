@@ -123,6 +123,91 @@ def gateway_app(
     )
 
 
+@pytest.mark.asyncio
+async def test_publish_once_deduplicates_stream_entries(
+    ledger: RedisStreamLedger,
+) -> None:
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_SUBMITTED,
+        sender="test",
+        payload={"goal": "publish once"},
+        event_id="event-once",
+    )
+
+    first = await ledger.publish_once("titan:test:once", envelope)
+    second = await ledger.publish_once("titan:test:once", envelope)
+
+    assert first == second
+    assert await ledger.client.xlen("titan:test:once") == 1
+    assert (
+        await ledger.published_entry_id("titan:test:once", envelope.event_id)
+        == first
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_dead_letters_malformed_entry(
+    ledger: RedisStreamLedger,
+) -> None:
+    stream = "titan:test:poison"
+    group = "titan-test-poison"
+    await ledger.ensure_group(stream, group)
+    await ledger.client.xadd(stream, {"event_id": "missing-fields"})
+    consumer = ledger.consume(stream, group, "test-consumer")
+    pending = asyncio.create_task(anext(consumer))
+    try:
+        for _ in range(40):
+            if await ledger.client.xlen("titan:dlq") == 1:
+                break
+            await asyncio.sleep(0.05)
+        entries = await ledger.client.xrange("titan:dlq", count=5)
+        assert len(entries) == 1
+        _entry_id, fields = entries[0]
+        dead_letter = EventEnvelope.from_redis_fields(fields)
+        assert dead_letter.event_type == EventType.TASK_DEAD_LETTERED
+        assert dead_letter.payload["source_stream"] == stream
+        pending_state = await ledger.client.xpending(stream, group)
+        assert pending_state["pending"] == 0
+    finally:
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await consumer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_consume_recovers_stale_pending_entry(
+    ledger: RedisStreamLedger,
+) -> None:
+    stream = "titan:test:recovery"
+    group = "titan-test-recovery"
+    await ledger.ensure_group(stream, group)
+    envelope = EventEnvelope(
+        event_type=EventType.TASK_ASSIGNED,
+        sender="test",
+        payload={"goal": "recover me"},
+    )
+    await ledger.publish(stream, envelope)
+    await ledger.client.xreadgroup(
+        groupname=group,
+        consumername="crashed-worker",
+        streams={stream: ">"},
+        count=1,
+    )
+    await asyncio.sleep(0.03)
+    consumer = ledger.consume(
+        stream, group, "recovery-worker", block_ms=10, min_idle_ms=10
+    )
+    try:
+        entry_id, recovered = await asyncio.wait_for(
+            anext(consumer), timeout=2.0
+        )
+        assert entry_id
+        assert recovered.correlation_id == envelope.correlation_id
+    finally:
+        await consumer.aclose()
+
+
 def test_router_resolution_rules(orchestrator: TitanOrchestrator) -> None:
     explicit = EventEnvelope(
         event_type=EventType.TASK_SUBMITTED,

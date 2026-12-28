@@ -33,6 +33,7 @@ class FakeLedger:
         self.published = []
         self.acknowledged = []
         self.groups = []
+        self.dedup = {}
 
     async def consume(self, stream: str, group: str, consumer: str):
         entries = self.incoming if stream == "titan:tasks:incoming" else self.results
@@ -45,6 +46,16 @@ class FakeLedger:
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         self.published.append((stream, envelope))
         return "1-0"
+
+    async def publish_once(
+        self, stream: str, envelope: EventEnvelope
+    ) -> str:
+        key = (stream, envelope.event_id)
+        if key in self.dedup:
+            return self.dedup[key]
+        entry_id = await self.publish(stream, envelope)
+        self.dedup[key] = entry_id
+        return entry_id
 
     async def ack(self, stream: str, group: str, entry_id: str) -> None:
         self.acknowledged.append((stream, group, entry_id))
@@ -152,3 +163,39 @@ async def test_results_loop_escalates_unrecoverable_failure() -> None:
     state = await orchestrator.get_task_state(result.correlation_id)
     assert state["status"] == "escalated"
     assert state["error"] == "unrecoverable"
+
+
+async def test_route_loop_leaves_entry_pending_and_deduplicates_retry() -> None:
+    class FailingHashClient(FakeHashClient):
+        async def hset(self, key: str, mapping: dict[str, str]) -> None:
+            raise RuntimeError("Redis unavailable")
+
+    incoming = make_envelope(goal="fix a Python bug")
+    ledger = FakeLedger(incoming=[("1-0", incoming)])
+    ledger.client = FailingHashClient()
+    orchestrator = TitanOrchestrator(ledger)
+
+    await orchestrator._route_loop()
+    await orchestrator._route_loop()
+
+    assert ledger.acknowledged == []
+    assert len(ledger.published) == 1
+
+
+async def test_results_loop_leaves_entry_pending_when_state_fails() -> None:
+    class FailingHashClient(FakeHashClient):
+        async def hset(self, key: str, mapping: dict[str, str]) -> None:
+            raise RuntimeError("Redis unavailable")
+
+    result = make_envelope(
+        event_type=EventType.TASK_COMPLETED,
+        correlation_id="correlation-complete",
+        result="done",
+    )
+    ledger = FakeLedger(results=[("2-0", result)])
+    ledger.client = FailingHashClient()
+    orchestrator = TitanOrchestrator(ledger)
+
+    await orchestrator._results_loop()
+
+    assert ledger.acknowledged == []

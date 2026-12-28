@@ -5,6 +5,8 @@ import contextlib
 import hmac
 import json
 import os
+from dataclasses import replace
+from uuid import uuid4
 
 from fastapi import (
     FastAPI,
@@ -163,10 +165,11 @@ def create_gateway_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Invalid original_event in DLQ entry",
             ) from exc
+        replay = replace(original, event_id=uuid4().hex)
         await ledger.client.delete(
             f"titan:retries:{original.correlation_id}"
         )
-        new_id = await ledger.publish(dispatch_stream, original)
+        new_id = await ledger.publish(dispatch_stream, replay)
         await ledger.client.xdel("titan:dlq", entry_id)
         return {
             "replayed_correlation_id": original.correlation_id,
