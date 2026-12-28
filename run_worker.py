@@ -51,7 +51,7 @@ async def main() -> None:
         if hasattr(llm, "aclose"):
             await llm.aclose()
         await ledger.close()
-        await telemetry.aclose()
+        await telemetry.close()
 
 
 if __name__ == "__main__":

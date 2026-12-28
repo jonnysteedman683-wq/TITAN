@@ -17,7 +17,7 @@ class FakeTelemetry:
         if False:
             yield "", ""
 
-    async def aclose(self) -> None:
+    async def close(self) -> None:
         self.closed = True
 
 

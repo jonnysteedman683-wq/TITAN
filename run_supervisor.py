@@ -46,7 +46,7 @@ async def main() -> None:
         await asyncio.gather(orchestrator.run(), reaper.run())
     finally:
         await ledger.close()
-        await telemetry.aclose()
+        await telemetry.close()
 
 
 if __name__ == "__main__":

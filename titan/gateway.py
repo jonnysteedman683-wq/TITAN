@@ -19,7 +19,7 @@ from fastapi import (
 from pydantic import BaseModel
 
 from .bus import RedisStreamLedger, RedisTelemetryBus
-from .envelopes import TaskSpec
+from .envelopes import EventEnvelope, TaskSpec
 
 
 class TaskRequest(BaseModel):
@@ -96,7 +96,7 @@ def create_gateway_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await ledger.close()
-        await telemetry.aclose()
+        await telemetry.close()
 
     @app.post("/tasks", dependencies=[Depends(verify_http_token)])
     async def submit_task(request: TaskRequest) -> dict[str, str]:
@@ -107,6 +107,71 @@ def create_gateway_app(
         return {
             "correlation_id": envelope.correlation_id,
             "stream_entry_id": entry_id,
+        }
+
+    @app.get("/tasks/{correlation_id}", dependencies=[Depends(verify_http_token)])
+    async def get_task_status(correlation_id: str) -> dict[str, object]:
+        state = await ledger.client.hgetall(
+            f"titan:task_state:{correlation_id}"
+        )
+        if not state:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found",
+            )
+        return {"correlation_id": correlation_id, "state": state}
+
+    @app.get("/dlq", dependencies=[Depends(verify_http_token)])
+    async def list_dlq(
+        count: int = Query(default=25, ge=1, le=200),
+    ) -> dict[str, object]:
+        entries = await ledger.client.xrevrange("titan:dlq", count=count)
+        items = [
+            {"entry_id": entry_id, "fields": fields}
+            for entry_id, fields in entries
+        ]
+        return {"count": len(items), "items": items}
+
+    @app.post("/dlq/replay/{entry_id}", dependencies=[Depends(verify_http_token)])
+    async def replay_dlq_entry(entry_id: str) -> dict[str, str]:
+        matches = await ledger.client.xrange(
+            "titan:dlq", min=entry_id, max=entry_id, count=1
+        )
+        if not matches:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="DLQ entry not found",
+            )
+        _entry_id, fields = matches[0]
+        try:
+            dlq_envelope = EventEnvelope.from_redis_fields(fields)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid DLQ envelope",
+            ) from exc
+        raw_original = dlq_envelope.payload.get("original_event")
+        if not isinstance(raw_original, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="DLQ entry has no replayable original_event",
+            )
+        try:
+            original = EventEnvelope.from_redis_fields(raw_original)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid original_event in DLQ entry",
+            ) from exc
+        await ledger.client.delete(
+            f"titan:retries:{original.correlation_id}"
+        )
+        new_id = await ledger.publish(dispatch_stream, original)
+        await ledger.client.xdel("titan:dlq", entry_id)
+        return {
+            "replayed_correlation_id": original.correlation_id,
+            "new_stream_entry_id": new_id,
+            "removed_dlq_entry_id": entry_id,
         }
 
     @app.websocket("/ws/telemetry")
