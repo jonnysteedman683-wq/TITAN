@@ -18,13 +18,15 @@ TITAN is a decoupled, event-driven multi-agent framework built around persistent
 SOUL.md                 Constitutional identity, boundaries, and policy
 pyproject.toml          Package metadata and dependencies
 run_cluster.py          Local multi-worker entrypoint
+run_supervisor.py       Capability router and dead-letter reaper entrypoint
 titan/
   envelopes.py          Canonical EventEnvelope, TaskSpec, and EventType schemas
   bus.py                Redis Streams ledger and ZeroMQ telemetry bridge
   governance.py         SOUL.md loader and AST safety validator
   tools.py              Async ToolRegistry and sandboxed executor
   agent.py              Autonomous Plan -> Act -> Observe worker loop
-  orchestrator.py       Task router, result consumer, and stale-worker reaper
+  orchestrator.py       Capability router, task state, and result supervisor
+  reaper.py             XAUTOCLAIM recovery, retry backoff, DLQ, and escalation
   gateway.py            FastAPI HTTP and WebSocket bridge
   run_cluster.py        Package cluster runner
 tests/                  Focused unit and async flow tests
@@ -61,8 +63,20 @@ The response contains the task `correlation_id` and Redis stream entry ID. Live 
 
 `LocalEchoLLM` is included only as a deterministic local smoke-test provider. Applications should supply an `LLMProvider` implementation to `run_cluster` or `TitanAgent` for real model-backed decisions.
 
+## Run routed supervision
+
+Run the capability router and dead-letter reaper alongside workers for the code, research, ops, and general streams:
+
+```bash
+python run_supervisor.py
+```
+
+The router consumes `titan:tasks:incoming`, records state in `titan:task_state:<correlation_id>`, and publishes assignments to capability-specific streams. Configure a gateway or other dispatcher to publish incoming tasks to that stream when using routed supervision.
+
 ## Recovery and sandboxing
 
-All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `RedisStreamLedger.claim_stale` and `TitanOrchestrator.reap_stale_workers` use `XAUTOCLAIM` to recover entries from workers that stop acknowledging within the configured idle window.
+All authoritative task transitions flow through Redis Streams with `XADD`, `XREADGROUP`, and `XACK`. `DeadLetterReaper` uses `XAUTOCLAIM` to recover stalled entries, stores explicit attempt counts, schedules exponential backoff with jitter in `titan:retry_schedule`, and atomically pops due retries with Lua. Exhausted retries are preserved in `titan:dlq` and escalated through `titan:escalations`.
+
+Workers must be idempotent because recovery provides at-least-once delivery. Set `min_idle_ms` above the worst-case worker step timeout, and use `correlation_id` as an idempotency key for irreversible side effects.
 
 The default Python tool uses an isolated interpreter and rejects common forbidden imports, dangerous calls, and dunder access. The AST gate is a first line of defense, not a complete security boundary. For untrusted third-party code or autonomous self-modification, replace `run_safe_python` with an ephemeral rootless container using no network, a read-only filesystem, and strict CPU and memory limits.
