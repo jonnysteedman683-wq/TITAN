@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
-from titan.bus import RedisStreamLedger, ZmqTelemetryBus
+from titan.bus import RedisStreamLedger, RedisTelemetryBus
 from titan.orchestrator import DEFAULT_ROUTES, TitanOrchestrator
 from titan.reaper import DeadLetterReaper, ReaperPolicy, WatchedStream
 
@@ -14,10 +15,11 @@ logging.basicConfig(
 
 
 async def main() -> None:
-    ledger = RedisStreamLedger("redis://127.0.0.1:6379/0")
-    telemetry = ZmqTelemetryBus("tcp://127.0.0.1:5555")
+    redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+    ledger = RedisStreamLedger(redis_url)
+    telemetry = RedisTelemetryBus(redis_url)
     await ledger.connect()
-    telemetry.bind_publisher()
+    await telemetry.connect_publisher()
     orchestrator = TitanOrchestrator(ledger=ledger, telemetry=telemetry)
     watched = [
         WatchedStream(stream=route.stream, consumer_group=route.consumer_group)
@@ -44,7 +46,7 @@ async def main() -> None:
         await asyncio.gather(orchestrator.run(), reaper.run())
     finally:
         await ledger.close()
-        telemetry.close()
+        await telemetry.aclose()
 
 
 if __name__ == "__main__":

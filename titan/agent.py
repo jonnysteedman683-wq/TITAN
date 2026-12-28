@@ -5,7 +5,7 @@ import contextlib
 import logging
 from typing import Any, Protocol
 
-from .bus import RedisStreamLedger, ZmqTelemetryBus
+from .bus import RedisStreamLedger, RedisTelemetryBus
 from .envelopes import EventEnvelope, EventType
 from .governance import Constitution
 from .tools import ToolRegistry
@@ -28,7 +28,7 @@ class TitanAgent:
         self,
         agent_id: str,
         ledger: RedisStreamLedger,
-        telemetry: ZmqTelemetryBus,
+        telemetry: RedisTelemetryBus,
         tools: ToolRegistry,
         llm: LLMProvider,
         constitution: Constitution,

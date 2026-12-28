@@ -9,7 +9,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
-from .bus import RedisStreamLedger, ZmqTelemetryBus
+from .bus import RedisStreamLedger, RedisTelemetryBus
 from .envelopes import EventEnvelope, EventType, TaskSpec
 
 logger = logging.getLogger("titan.orchestrator")
@@ -62,7 +62,7 @@ class TitanOrchestrator:
     def __init__(
         self,
         ledger: RedisStreamLedger,
-        telemetry: ZmqTelemetryBus | str | None = None,
+        telemetry: RedisTelemetryBus | str | None = None,
         orchestrator_id: str = "orchestrator-1",
         incoming_stream: str = "titan:tasks:incoming",
         results_stream: str = "titan:results",

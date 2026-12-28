@@ -7,10 +7,10 @@ from typing import Any
 import uvicorn
 
 from .agent import TitanAgent
-from .bus import RedisStreamLedger, ZmqTelemetryBus
+from .bus import RedisStreamLedger, RedisTelemetryBus
 from .gateway import create_gateway_app
 from .governance import Constitution
-from .tools import ToolRegistry, build_default_registry
+from .tools import build_default_registry
 
 
 class LocalEchoLLM:
@@ -26,16 +26,15 @@ class LocalEchoLLM:
 
 async def run_cluster(
     redis_url: str = "redis://127.0.0.1:6379/0",
-    telemetry_endpoint: str = "tcp://127.0.0.1:5555",
     workers: int = 2,
     host: str = "127.0.0.1",
     port: int = 8000,
     llm: Any = None,
 ) -> None:
     ledger = RedisStreamLedger(redis_url)
-    telemetry = ZmqTelemetryBus(telemetry_endpoint)
-    telemetry.bind_publisher()
+    telemetry = RedisTelemetryBus(redis_url)
     await ledger.connect()
+    await telemetry.connect_publisher()
     constitution = Constitution.load()
     tools = build_default_registry()
     provider = llm or LocalEchoLLM()
@@ -51,7 +50,9 @@ async def run_cluster(
         for index in range(workers)
     ]
     agent_tasks = [asyncio.create_task(agent.run()) for agent in agents]
-    app = create_gateway_app(ledger, telemetry)
+    app = create_gateway_app(
+        ledger, telemetry, dispatch_stream="titan:tasks:worker"
+    )
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=port, log_level="info")
     )
@@ -62,13 +63,14 @@ async def run_cluster(
             task.cancel()
         await asyncio.gather(*agent_tasks, return_exceptions=True)
         await ledger.close()
-        telemetry.close()
+        await telemetry.aclose()
+        if hasattr(provider, "aclose"):
+            await provider.aclose()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a local TITAN cluster")
     parser.add_argument("--redis-url", default="redis://127.0.0.1:6379/0")
-    parser.add_argument("--telemetry-endpoint", default="tcp://127.0.0.1:5555")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -77,7 +79,6 @@ def main() -> None:
         asyncio.run(
             run_cluster(
                 redis_url=args.redis_url,
-                telemetry_endpoint=args.telemetry_endpoint,
                 workers=args.workers,
                 host=args.host,
                 port=args.port,

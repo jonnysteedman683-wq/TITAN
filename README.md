@@ -1,13 +1,13 @@
 # TITAN
 
-TITAN is a decoupled, event-driven multi-agent framework built around persistent Redis Streams event ledgers, low-latency ZeroMQ telemetry, a WebSocket client gateway, constitutional guardrails, and AST-validated sandboxed tool execution.
+TITAN is a decoupled, event-driven multi-agent framework built around persistent Redis Streams event ledgers, authenticated Redis Pub/Sub telemetry, a WebSocket client gateway, constitutional guardrails, and AST-validated sandboxed tool execution.
 
 ## Architecture
 
 | Layer | Default | Purpose |
 | --- | --- | --- |
 | Task and event ledger | Redis Streams + consumer groups | Durable append-only tasks, results, acknowledgements, and recovery |
-| Live telemetry | ZeroMQ PUB/SUB | High-frequency heartbeats and agent events without another broker |
+| Live telemetry | Authenticated Redis Pub/Sub | Heartbeats and agent events without a separate telemetry socket |
 | Governance | SOUL.md constitutional loader | Immutable identity, safety boundaries, and operating policy |
 | Tool execution | AST static gate + async subprocess | Reject forbidden imports, calls, and dunder access before execution |
 | Memory | Short-term history + persistent ledger | Replay exact tool calls and state transitions |
@@ -17,19 +17,25 @@ TITAN is a decoupled, event-driven multi-agent framework built around persistent
 ```text
 SOUL.md                 Constitutional identity, boundaries, and policy
 pyproject.toml          Package metadata and dependencies
+Dockerfile              Non-root container image
+docker-compose.yml      Hardened local Redis, gateway, supervisor, and workers
+.env.example            Secret and provider placeholders; copy to .env
 run_cluster.py          Local multi-worker entrypoint
+run_gateway.py          Container gateway entrypoint
 run_supervisor.py       Capability router and dead-letter reaper entrypoint
+run_worker.py           Container worker entrypoint
 titan/
   envelopes.py          Canonical EventEnvelope, TaskSpec, and EventType schemas
-  bus.py                Redis Streams ledger and ZeroMQ telemetry bridge
+  bus.py                Redis Streams ledger and Redis Pub/Sub telemetry
   governance.py         SOUL.md loader and AST safety validator
+  llm.py                Gemini, OpenAI-compatible, and fallback providers
   tools.py              Async ToolRegistry and sandboxed executor
   agent.py              Autonomous Plan -> Act -> Observe worker loop
   orchestrator.py       Capability router, task state, and result supervisor
   reaper.py             XAUTOCLAIM recovery, retry backoff, DLQ, and escalation
-  gateway.py            FastAPI HTTP and WebSocket bridge
+  gateway.py            Authenticated FastAPI HTTP and WebSocket bridge
   run_cluster.py        Package cluster runner
-tests/                  Focused unit and async flow tests
+tests/                  Focused unit, security, and async flow tests
 ```
 
 ## Install and test
@@ -45,9 +51,10 @@ pytest
 
 ## Run a local cluster
 
-Start Redis on `127.0.0.1:6379`, then run:
+Start Redis, set a local gateway token, and run:
 
 ```bash
+export TITAN_API_TOKEN='replace-with-a-local-token'
 python -m titan.run_cluster --workers 2
 ```
 
@@ -55,13 +62,14 @@ The gateway listens on `127.0.0.1:8000` by default. Submit a task with:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/tasks \
+  -H "Authorization: Bearer ${TITAN_API_TOKEN}" \
   -H 'Content-Type: application/json' \
   -d '{"goal":"Solve a problem"}'
 ```
 
-The response contains the task `correlation_id` and Redis stream entry ID. Live agent telemetry is available at `ws://127.0.0.1:8000/ws/telemetry`; send `ping` to receive `pong`.
+The response contains the task `correlation_id` and Redis stream entry ID. Live agent telemetry is available at `ws://127.0.0.1:8000/ws/telemetry` with the same Bearer token; send `ping` to receive `pong`.
 
-`LocalEchoLLM` is included only as a deterministic local smoke-test provider. Applications should supply an `LLMProvider` implementation to `run_cluster` or `TitanAgent` for real model-backed decisions.
+`LocalEchoLLM` is included only as a deterministic local smoke-test provider. Container workers use `build_llm_provider()` for Gemini or OpenAI-compatible endpoints.
 
 ## Run routed supervision
 
@@ -71,7 +79,32 @@ Run the capability router and dead-letter reaper alongside workers for the code,
 python run_supervisor.py
 ```
 
-The router consumes `titan:tasks:incoming`, records state in `titan:task_state:<correlation_id>`, and publishes assignments to capability-specific streams. Configure a gateway or other dispatcher to publish incoming tasks to that stream when using routed supervision.
+The router consumes `titan:tasks:incoming`, records state in `titan:task_state:<correlation_id>`, and publishes assignments to capability-specific streams.
+
+## Hardened Docker Compose
+
+Copy `.env.example` to `.env` and replace every placeholder with a strong secret. Keep `.env` untracked; it is excluded by `.gitignore` and `.dockerignore`.
+
+```bash
+cp .env.example .env
+docker compose up --build -d
+```
+
+The Compose configuration provides:
+
+- Redis with AOF persistence and `--requirepass`, with no host port published.
+- A gateway published only at `127.0.0.1:8080:8080`, with Bearer auth on REST and WebSocket routes.
+- An `internal: true` `titan_internal` network and a separate `titan_edge` network for outbound LLM access.
+- Redis Pub/Sub telemetry over the authenticated Redis connection; no ZeroMQ listener or host port.
+
+Submit a routed task over loopback:
+
+```bash
+curl -X POST http://127.0.0.1:8080/tasks \
+  -H "Authorization: Bearer ${TITAN_API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"goal":"Write a Python script that computes the first 10 Fibonacci numbers"}'
+```
 
 ## Recovery and sandboxing
 

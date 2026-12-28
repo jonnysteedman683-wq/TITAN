@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import redis.asyncio as aioredis
-import zmq
-import zmq.asyncio
 
 from .envelopes import EventEnvelope
 
@@ -117,45 +115,62 @@ class RedisStreamLedger:
         return claimed
 
 
-class ZmqTelemetryBus:
-    def __init__(self, endpoint: str = "tcp://127.0.0.1:5555") -> None:
-        self._endpoint = endpoint
-        self._ctx = zmq.asyncio.Context()
-        self._pub: zmq.asyncio.Socket | None = None
-        self._sub: zmq.asyncio.Socket | None = None
-        self._closed = False
+class RedisTelemetryBus:
+    def __init__(
+        self,
+        redis_url: str = "redis://127.0.0.1:6379/0",
+        channel_prefix: str = "titan:telemetry:",
+    ) -> None:
+        self._redis_url = redis_url
+        self._channel_prefix = channel_prefix
+        self._publisher: aioredis.Redis | None = None
+        self._pubsub: Any = None
 
-    def bind_publisher(self) -> None:
-        self._pub = self._ctx.socket(zmq.PUB)
-        self._pub.setsockopt(zmq.LINGER, 0)
-        self._pub.bind(self._endpoint)
+    async def connect_publisher(self) -> None:
+        if self._publisher is None:
+            self._publisher = aioredis.from_url(
+                self._redis_url, decode_responses=True
+            )
+        await self._publisher.ping()
 
-    def connect_subscriber(self, topic_prefix: str = "") -> None:
-        self._sub = self._ctx.socket(zmq.SUB)
-        self._sub.setsockopt(zmq.LINGER, 0)
-        self._sub.connect(self._endpoint)
-        self._sub.setsockopt_string(zmq.SUBSCRIBE, topic_prefix)
+    async def connect_subscriber(self, topic_prefix: str = "") -> None:
+        if self._publisher is None:
+            await self.connect_publisher()
+        if self._pubsub is not None:
+            await self._pubsub.aclose()
+        self._pubsub = self._publisher.pubsub(ignore_subscribe_messages=True)
+        pattern = f"{self._channel_prefix}{topic_prefix}*"
+        await self._pubsub.psubscribe(pattern)
 
     async def emit(self, topic: str, envelope: EventEnvelope) -> None:
-        if self._pub is None:
-            raise RuntimeError("Publisher socket not bound.")
-        await self._pub.send_string(f"{topic} {envelope.to_json()}")
+        if self._publisher is None:
+            await self.connect_publisher()
+        await self._publisher.publish(
+            f"{self._channel_prefix}{topic}", envelope.to_json()
+        )
 
     async def listen(self) -> AsyncIterator[tuple[str, str]]:
-        if self._sub is None:
-            raise RuntimeError("Subscriber socket not connected.")
-        while True:
-            raw = await self._sub.recv_string()
-            topic, _, body = raw.partition(" ")
-            yield topic, body
+        if self._pubsub is None:
+            raise RuntimeError("Subscriber not connected.")
+        async for message in self._pubsub.listen():
+            if message.get("type") != "pmessage":
+                continue
+            channel = message["channel"]
+            data = message["data"]
+            if isinstance(channel, bytes):
+                channel = channel.decode("utf-8")
+            if isinstance(data, bytes):
+                data = data.decode("utf-8")
+            if channel.startswith(self._channel_prefix):
+                topic = channel[len(self._channel_prefix) :]
+            else:
+                topic = channel
+            yield topic, data
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        for socket in (self._pub, self._sub):
-            if socket is not None:
-                socket.close(linger=0)
-        self._pub = None
-        self._sub = None
-        self._closed = True
-        self._ctx.term()
+    async def aclose(self) -> None:
+        if self._pubsub is not None:
+            await self._pubsub.aclose()
+            self._pubsub = None
+        if self._publisher is not None:
+            await self._publisher.aclose()
+            self._publisher = None
