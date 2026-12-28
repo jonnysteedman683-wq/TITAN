@@ -10,6 +10,7 @@ from .agent import TitanAgent
 from .bus import RedisStreamLedger, RedisTelemetryBus
 from .gateway import create_gateway_app
 from .governance import Constitution
+from .identity import unique_consumer_id
 from .observability import configure_logging
 from .tools import build_default_registry
 
@@ -41,7 +42,7 @@ async def run_cluster(
     provider = llm or LocalEchoLLM()
     agents = [
         TitanAgent(
-            agent_id=f"worker-{index}",
+            agent_id=unique_consumer_id("worker", str(index)),
             ledger=ledger,
             telemetry=telemetry,
             tools=tools,
