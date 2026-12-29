@@ -1,8 +1,14 @@
 import json
 
+import httpx
 import pytest
 
-from titan.tools import ToolRegistry, _docker_command, build_default_registry
+from titan.tools import (
+    ToolRegistry,
+    _docker_command,
+    _run_python_runner,
+    build_default_registry,
+)
 
 
 @pytest.mark.asyncio
@@ -58,6 +64,7 @@ async def test_default_sandbox_uses_docker(monkeypatch) -> None:
         return "{}"
 
     monkeypatch.delenv("TITAN_PYTHON_SANDBOX", raising=False)
+    monkeypatch.delenv("TITAN_SANDBOX_RUNNER_URL", raising=False)
     monkeypatch.setattr("titan.tools._run_python_docker", fake_docker)
     monkeypatch.setattr("titan.tools._run_python_subprocess", fake_subprocess)
     registry = build_default_registry()
@@ -66,6 +73,53 @@ async def test_default_sandbox_uses_docker(monkeypatch) -> None:
 
     assert result["ok"] is True
     assert calls == [("docker", "print(1)")]
+
+
+@pytest.mark.asyncio
+async def test_docker_runner_url_uses_http_runner(monkeypatch) -> None:
+    calls = []
+
+    async def fake_http(code: str) -> str:
+        calls.append(("http", code))
+        return "{}"
+
+    async def fake_docker(code: str) -> str:
+        calls.append(("docker", code))
+        return "{}"
+
+    monkeypatch.setenv("TITAN_PYTHON_SANDBOX", "docker")
+    monkeypatch.setenv("TITAN_SANDBOX_RUNNER_URL", "http://sandbox:8081")
+    monkeypatch.setenv("TITAN_SANDBOX_TOKEN", "sandbox-token-32bytes-secur3")
+    monkeypatch.setattr("titan.tools._run_python_runner", fake_http)
+    monkeypatch.setattr("titan.tools._run_python_docker", fake_docker)
+    registry = build_default_registry()
+
+    result = await registry.execute("run_safe_python", {"code": "print(1)"})
+
+    assert result["ok"] is True
+    assert calls == [("http", "print(1)")]
+
+
+@pytest.mark.asyncio
+async def test_run_python_runner_posts_code_with_auth(monkeypatch) -> None:
+    monkeypatch.setenv("TITAN_SANDBOX_RUNNER_URL", "http://sandbox:8081/")
+    monkeypatch.setenv("TITAN_SANDBOX_TOKEN", "sandbox-token-32bytes-secur3")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://sandbox:8081/execute"
+        assert request.headers["authorization"] == (
+            "Bearer sandbox-token-32bytes-secur3"
+        )
+        assert json.loads(request.content) == {"code": "print(1)"}
+        return httpx.Response(
+            200, json={"exit_code": 0, "stdout": "1", "stderr": ""}
+        )
+
+    result = await _run_python_runner(
+        "print(1)", transport=httpx.MockTransport(handler)
+    )
+
+    assert json.loads(result)["stdout"] == "1"
 
 
 @pytest.mark.asyncio

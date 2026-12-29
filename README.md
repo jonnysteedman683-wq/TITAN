@@ -19,10 +19,11 @@ SOUL.md                 Constitutional identity, boundaries, and policy
 pyproject.toml          Package metadata, dependencies, and console script
 .github/workflows/ci.yml GitHub Actions Redis 7.4 test workflow
 Dockerfile              Non-root container image
-docker-compose.yml      Hardened local Redis, gateway, supervisor, and workers
+docker-compose.yml      Hardened local Redis, gateway, supervisor, sandbox, and workers
 .env.example            Secret and provider placeholders; copy to .env
 run_cluster.py          Local multi-worker entrypoint
 run_gateway.py          Container gateway entrypoint
+run_sandbox.py          Internal Docker sandbox runner entrypoint
 run_supervisor.py       Capability router and dead-letter reaper entrypoint
 run_worker.py           Container worker entrypoint
 deploy/                 Production deployment overrides and guidance
@@ -44,6 +45,7 @@ titan/
   orchestrator.py       Capability router, task state, and result supervisor
   reaper.py             XAUTOCLAIM recovery, retry backoff, DLQ, and escalation
   gateway.py            Authenticated FastAPI HTTP and WebSocket bridge
+  sandbox.py            Authenticated internal Docker sandbox runner API
   run_cluster.py        Package cluster runner
 tests/                  Focused unit, security, and async flow tests
 ```
@@ -195,4 +197,4 @@ Workers must be idempotent because recovery provides at-least-once delivery. Set
 
 The default Python tool validates its argument schema and executes code against a strict AST allowlist for imports, builtins, and methods. The Docker backend is the default and runs with no network, a read-only filesystem, dropped capabilities, `no-new-privileges`, Docker's default seccomp profile, an unprivileged user, and CPU, memory, and PID limits. Use a dedicated sandbox runner for untrusted third-party code.
 
-Set `TITAN_PYTHON_SANDBOX=subprocess` only for local smoke tests. The Compose workers set this override explicitly because they do not provide a Docker runner; do not mount a host Docker socket into worker containers.
+Set `TITAN_PYTHON_SANDBOX=subprocess` only for local smoke tests outside the Compose deployment. Compose runs a dedicated `sandbox` service with the Docker socket mounted only in that internal-only service. Workers call it over authenticated HTTP using `TITAN_SANDBOX_RUNNER_URL` and `TITAN_SANDBOX_TOKEN`; they do not receive the Docker socket. Keep the sandbox service off `titan_edge` and do not publish its port.
