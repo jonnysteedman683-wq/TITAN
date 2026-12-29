@@ -36,11 +36,39 @@ def test_validate_python_ast_allows_allowlisted_module_functions() -> None:
         "(lambda: 1)()",
         "try:\n    print(1)\nexcept Exception:\n    pass",
         "from math import *",
+        # Indirect access to forbidden builtins (Sourcery's critical finding)
+        "import random, operator\nprint(operator.methodcaller('getuid')(random._os))",
+        "import operator\nprint(operator.attrgetter('__class__.__base__')(()))",
+        "from random import _os",
+        "import random\nprint(random._os)",
+        "from json.codecs import open as o\nprint(list(o('/etc/hostname')))",
+        "import json\nprint(list(map(list, map(json.codecs.open, ['/etc/hostname']))))",
+        "import statistics\nprint(statistics.sys.modules)",
+        "print(list(map(open, ['/etc/hostname'])))",
+        "import json\nprint = json.loads\nprint('1')",
+        "def f(print):\n    return print",
+        "import json\n@json.loads\ndef f():\n    return 1",
+        "x = [print]\nx[0]('hi')",
+        "def f():\n    return 1\nprint('{0.__globals__}'.format(f))",
+        "match 1:\n    case 1:\n        print(1)",
     ],
 )
 def test_validate_python_ast_rejects_forbidden_code(source: str) -> None:
     with pytest.raises(SafetyViolation):
         validate_python_ast(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def double(x):\n    return x * 2\nprint(list(map(double, [1, 2])))",
+        "total = 0\nfor i in range(3):\n    total = total + i\nprint(f'{total}')",
+        "import math\nimport math\nprint(math.pi)",
+        "import random, statistics\nrandom.seed(1)\nprint(statistics.mean([1, 2]))",
+    ],
+)
+def test_validate_python_ast_still_allows_ordinary_code(source: str) -> None:
+    validate_python_ast(source)
 
 
 def test_validate_python_ast_reports_syntax_errors() -> None:
